@@ -1,0 +1,149 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: sorte-app 0.1.0\n"
+"Language: it\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Plural-Forms: nplurals=2; plural=(n != 1);\n"
+
+msgid "Lists: {}"
+msgstr "Liste: {}"
+
+msgid "Stop (Space)"
+msgstr "Ferma (Spazio)"
+
+msgid "Spin (Space)"
+msgstr "Gira (Spazio)"
+
+msgid "Undo"
+msgstr "Annulla"
+
+msgid "Redo"
+msgstr "Ripeti"
+
+msgid "Menu"
+msgstr "Menu"
+
+msgid "Preferences (Ctrl+,)"
+msgstr "Preferenze (Ctrl+,)"
+
+msgid "About Sorte"
+msgstr "Informazioni su Sorte"
+
+msgid "At least 2 active entries required"
+msgstr "Servono almeno 2 voci attive"
+
+msgid "Entries"
+msgstr "Voci"
+
+msgid "Look"
+msgstr "Aspetto"
+
+msgid "Results"
+msgstr "Risultati"
+
+msgid "Title"
+msgstr "Titolo"
+
+msgid "Add entry or paste lines…"
+msgstr "Aggiungi voce o incolla righe…"
+
+msgid "Show all"
+msgstr "Mostra tutte"
+
+msgid "Reset counts"
+msgstr "Azzera"
+
+msgid "Shuffle"
+msgstr "Mescola"
+
+msgid "Picker"
+msgstr "Picker"
+
+msgid "Duration: {} s"
+msgstr "Durata: {} s"
+
+msgid "Sounds"
+msgstr "Suoni"
+
+msgid "Spin start sound"
+msgstr "Suono avvio"
+
+msgid "Slice ticks"
+msgstr "Click tacche"
+
+msgid "Arrival chime"
+msgstr "Suono arrivo"
+
+msgid "{} draws recorded"
+msgstr "{} estrazioni"
+
+msgid "Clear"
+msgstr "Svuota"
+
+msgid "Winner"
+msgstr "Risultato"
+
+msgid "Done"
+msgstr "Fatto"
+
+msgid "Hide choice"
+msgstr "Nascondi scelta"
+
+msgid "Hide all instances"
+msgstr "Nascondi tutte le istanze"
+
+msgid "Add count (+1)"
+msgstr "Aggiungi conteggio (+1)"
+
+msgid "Saved lists"
+msgstr "Liste salvate"
+
+msgid "Close"
+msgstr "Chiudi"
+
+msgid "New list name…"
+msgstr "Nome nuova lista…"
+
+msgid "New"
+msgstr "Nuova"
+
+msgid "Duplicate"
+msgstr "Duplica"
+
+msgid "Preferences"
+msgstr "Preferenze"
+
+msgid "Theme:"
+msgstr "Tema:"
+
+msgid "System"
+msgstr "Sistema"
+
+msgid "Light"
+msgstr "Chiaro"
+
+msgid "Dark"
+msgstr "Scuro"
+
+msgid "Language:"
+msgstr "Lingua:"
+
+msgid "Volume: {}%"
+msgstr "Volume: {}%"
+
+msgid "Reduce motion"
+msgstr "Riduci animazioni"
+
+msgid "Audio trim: {} ms"
+msgstr "Calibrazione audio: {} ms"
+
+msgid "Version {}"
+msgstr "Versione {}"
+
+msgid "Open source desktop random picker — GPL-3.0-only"
+msgstr "Estrattore casuale desktop open source — GPL-3.0-only"
+
+msgid "Bundled fonts: Noto (SIL OFL 1.1). Powered by Rust, Slint, Vello & Kira (GPLv3-compatible licenses)."
+msgstr "Font inclusi: Noto (SIL OFL 1.1). Basato su Rust, Slint, Vello e Kira (licenze compatibili con GPLv3)."

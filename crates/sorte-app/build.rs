@@ -1,3 +1,7 @@
 fn main() {
-    slint_build::compile("ui/main.slint").expect("compile Slint UI");
+    let config = slint_build::CompilerConfiguration::new()
+        .with_style("fluent".into())
+        .with_bundled_translations("translations")
+        .with_default_translation_context(slint_build::DefaultTranslationContext::None);
+    slint_build::compile_with_config("ui/main.slint", config).expect("compile Slint UI");
 }

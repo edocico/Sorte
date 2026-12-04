@@ -5,6 +5,7 @@ import {
     HorizontalBox,
     LineEdit,
     ListView,
+    Palette,
     Slider,
     Switch,
     VerticalBox,
@@ -32,6 +33,57 @@ export struct ListRow {
     active: bool,
 }
 
+export struct PickerOption {
+    id: string,
+    name: string,
+    enabled: bool,
+    reason: string,
+    active: bool,
+}
+
+export struct ChoiceOption {
+    key: string,
+    label: string,
+}
+
+export struct SchemaFieldRow {
+    key: string,
+    label: string,
+    kind: int, // 0 = bool, 1 = int, 2 = float, 3 = choice
+    bool-val: bool,
+    int-val: int,
+    int-min: int,
+    int-max: int,
+    float-val: float,
+    float-min: float,
+    float-max: float,
+    float-step: float,
+    choice-selected: string,
+    choices: [ChoiceOption],
+}
+
+/// Design tokens for colours, radii, and synchronized motion timing (CLAUDE.md § UI).
+export global Tokens {
+    in-out property <bool> is-dark: true;
+    in-out property <bool> reduce-motion: false;
+
+    out property <length> radius-sm: 6px;
+    out property <length> radius-md: 8px;
+    out property <length> radius-lg: 14px;
+
+    out property <duration> dur-fast: reduce-motion ? 0ms : 120ms;
+    out property <duration> dur-normal: reduce-motion ? 0ms : 200ms;
+    out property <duration> dur-slow: reduce-motion ? 0ms : 320ms;
+
+    out property <color> bg-app: is-dark ? #14161b : #f3f5f8;
+    out property <color> bg-panel: is-dark ? #1b1e25 : #ffffff;
+    out property <color> bg-card: is-dark ? #232730 : #f0f2f6;
+    out property <color> border-col: is-dark ? #303542 : #d5dbe5;
+    out property <color> text-primary: is-dark ? #eef2f8 : #161920;
+    out property <color> text-muted: is-dark ? #9ca6b8 : #5a6475;
+    out property <color> accent: #2f76e0;
+}
+
 export component MainWindow inherits Window {
     title: "Sorte";
     min-width: 960px;
@@ -39,9 +91,8 @@ export component MainWindow inherits Window {
     preferred-width: 1280px;
     preferred-height: 800px;
 
-    // Theme & localization flags
-    in property <bool> is-dark: true;
-    in property <bool> lang-en: false;
+    // Metadata
+    in property <string> app-version: "0.1.0";
 
     // Stage output & dimensions in physical pixels
     in property <image> stage-image;
@@ -59,28 +110,33 @@ export component MainWindow inherits Window {
     in property <string> status-banner: "";
     in property <string> backend-badge: "vello";
 
-    // Side panel tabs (0 = Entries, 1 = Aspect, 2 = History)
+    // Side panel tabs (0 = Entries, 1 = Aspect, 2 = Results)
     in-out property <int> active-tab: 0;
     in-out property <string> new-entry-text: "";
     in property <string> entries-summary: "";
     in property <[EntryRow]> entries: [];
     in property <[HistoryRow]> history: [];
+    private property <int> drag-from: -1;
+    private property <int> drag-target: -1;
 
-    // Per-list & picker settings
+    // Schema-driven picker registry & list settings
+    in property <[PickerOption]> pickers: [];
+    in property <[SchemaFieldRow]> picker-fields: [];
     in-out property <int> spin-duration-secs: 8;
-    in-out property <int> wheel-speed: 5;
-    in-out property <bool> wheel-idle-spin: false;
     in-out property <bool> sound-start: true;
     in-out property <bool> sound-ticks: true;
     in-out property <bool> sound-end: true;
 
-    // Modals: Result, Lists, Settings
+    // Modals & in-window menu: Result, Lists, Preferences, About, Menu dropdown
     in-out property <bool> result-open: false;
+    in-out property <int> result-focus-idx: 0;
     in property <string> result-winner: "";
     in-out property <bool> lists-open: false;
     in property <[ListRow]> lists: [];
     in-out property <string> new-list-title: "";
     in-out property <bool> settings-open: false;
+    in-out property <bool> about-open: false;
+    in-out property <bool> menu-open: false;
 
     // Global preferences (0 = System, 1 = Light/It, 2 = Dark/En)
     in-out property <int> pref-theme: 0;
@@ -89,14 +145,11 @@ export component MainWindow inherits Window {
     in-out property <bool> pref-reduce-motion: false;
     in-out property <int> pref-trim-ms: 0;
 
-    // Palette derived from `is-dark`
-    property <color> bg-app: root.is-dark ? #14161b : #f3f5f8;
-    property <color> bg-panel: root.is-dark ? #1b1e25 : #ffffff;
-    property <color> bg-card: root.is-dark ? #232730 : #f0f2f6;
-    property <color> border-col: root.is-dark ? #303542 : #d5dbe5;
-    property <color> text-primary: root.is-dark ? #eef2f8 : #161920;
-    property <color> text-muted: root.is-dark ? #9ca6b8 : #5a6475;
-    property <color> accent: #2f76e0;
+    public function apply-appearance(dark: bool, reduce-motion: bool) {
+        Tokens.is-dark = dark;
+        Tokens.reduce-motion = reduce-motion;
+        Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
+    }
 
     // Callbacks
     callback spin-or-stop();
@@ -115,14 +168,20 @@ export component MainWindow inherits Window {
     callback step-entry-weight(int, int);
     callback move-entry-up(int);
     callback move-entry-down(int);
+    callback move-entry(int, int);
+    callback duplicate-entry(int);
     callback remove-entry(int);
     callback show-all-entries();
     callback reset-all-counts();
     callback shuffle-entries();
 
+    callback select-picker(string);
+    callback select-picker-index(int);
     callback set-spin-duration(int);
-    callback set-wheel-speed(int);
-    callback set-wheel-idle-spin(bool);
+    callback set-picker-bool(string, bool);
+    callback set-picker-int(string, int);
+    callback set-picker-float(string, float);
+    callback set-picker-choice(string, string);
     callback set-sound-enabled(int, bool);
     callback clear-history();
 
@@ -138,7 +197,7 @@ export component MainWindow inherits Window {
     callback set-pref-reduce-motion(bool);
     callback set-pref-trim-ms(int);
 
-    background: root.bg-app;
+    background: Tokens.bg-app;
 
     FocusScope {
         width: 100%;
@@ -148,9 +207,32 @@ export component MainWindow inherits Window {
                 root.toggle-debug-overlay();
                 return accept;
             }
-            if (ev.text == Key.Escape) {
-                if (root.result-open) {
+            if (root.result-open) {
+                if (ev.text == Key.Escape) {
                     root.result-action(0);
+                    return accept;
+                }
+                if (ev.text == Key.Return) {
+                    root.result-action(root.result-focus-idx);
+                    return accept;
+                }
+                if (ev.text == Key.Tab) {
+                    if (ev.modifiers.shift) {
+                        root.result-focus-idx = mod(root.result-focus-idx + 3, 4);
+                    } else {
+                        root.result-focus-idx = mod(root.result-focus-idx + 1, 4);
+                    }
+                    return accept;
+                }
+                return reject;
+            }
+            if (ev.text == Key.Escape) {
+                if (root.menu-open) {
+                    root.menu-open = false;
+                    return accept;
+                }
+                if (root.about-open) {
+                    root.about-open = false;
                     return accept;
                 }
                 if (root.lists-open) {
@@ -162,6 +244,35 @@ export component MainWindow inherits Window {
                     return accept;
                 }
             }
+            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.Return && !root.lists-open && !root.settings-open && !root.about-open) {
+                root.spin-or-stop();
+                return accept;
+            }
+            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == ",") {
+                root.menu-open = false;
+                root.about-open = false;
+                root.lists-open = false;
+                root.settings-open = true;
+                return accept;
+            }
+            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == "n") {
+                root.menu-open = false;
+                root.about-open = false;
+                root.settings-open = false;
+                root.lists-open = true;
+                return accept;
+            }
+            if (ev.modifiers.control || ev.modifiers.meta) {
+                if (ev.text == "1") { root.select-picker-index(0); return accept; }
+                if (ev.text == "2") { root.select-picker-index(1); return accept; }
+                if (ev.text == "3") { root.select-picker-index(2); return accept; }
+                if (ev.text == "4") { root.select-picker-index(3); return accept; }
+                if (ev.text == "5") { root.select-picker-index(4); return accept; }
+                if (ev.text == "6") { root.select-picker-index(5); return accept; }
+                if (ev.text == "7") { root.select-picker-index(6); return accept; }
+                if (ev.text == "8") { root.select-picker-index(7); return accept; }
+                if (ev.text == "9") { root.select-picker-index(8); return accept; }
+            }
             if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "y" || ev.text == "Z" || (ev.modifiers.shift && ev.text == "z"))) {
                 root.redo();
                 return accept;
@@ -170,7 +281,7 @@ export component MainWindow inherits Window {
                 root.undo();
                 return accept;
             }
-            if (ev.text == Key.Space && !root.result-open && !root.lists-open && !root.settings-open) {
+            if (ev.text == Key.Space && !root.lists-open && !root.settings-open && !root.about-open && !root.menu-open) {
                 root.spin-or-stop();
                 return accept;
             }
@@ -181,9 +292,10 @@ export component MainWindow inherits Window {
             // Top bar
             Rectangle {
                 height: 54px;
-                background: root.bg-panel;
+                background: Tokens.bg-panel;
                 border-width: 1px;
-                border-color: root.border-col;
+                border-color: Tokens.border-col;
+                animate background { duration: Tokens.dur-fast; easing: ease-out; }
 
                 HorizontalBox {
                     padding-left: 14px;
@@ -192,20 +304,29 @@ export component MainWindow inherits Window {
                     alignment: space-between;
 
                     HorizontalLayout {
-                        spacing: 10px;
+                        spacing: 8px;
                         Button {
-                            text: (root.lang-en ? "Lists: " : "Liste: ") + root.list-title;
-                            clicked => { root.lists-open = true; }
+                            text: @tr("Lists: {}", root.list-title);
+                            clicked => {
+                                root.menu-open = false;
+                                root.lists-open = true;
+                            }
+                        }
+                        for p in root.pickers: Button {
+                            primary: p.active;
+                            enabled: p.enabled && !root.is-spinning;
+                            text: p.name;
+                            clicked => { root.select-picker(p.id); }
                         }
                         Rectangle {
-                            background: root.bg-card;
-                            border-radius: 6px;
+                            background: Tokens.bg-card;
+                            border-radius: Tokens.radius-sm;
                             HorizontalLayout {
                                 padding-left: 10px;
                                 padding-right: 10px;
                                 Text {
                                     text: root.backend-badge;
-                                    color: root.text-muted;
+                                    color: Tokens.text-muted;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                 }
@@ -216,27 +337,29 @@ export component MainWindow inherits Window {
                     Button {
                         primary: true;
                         enabled: root.is-spinning || root.can-spin;
-                        text: root.is-spinning
-                            ? (root.lang-en ? "Stop (Space)" : "Ferma (Spazio)")
-                            : (root.lang-en ? "Spin (Space)" : "Gira (Spazio)");
-                        clicked => { root.spin-or-stop(); }
+                        text: root.is-spinning ? @tr("Stop (Space)") : @tr("Spin (Space)");
+                        clicked => {
+                            root.menu-open = false;
+                            root.spin-or-stop();
+                        }
                     }
 
                     HorizontalLayout {
                         spacing: 8px;
                         Button {
-                            text: root.lang-en ? "Undo" : "Annulla";
+                            text: @tr("Undo");
                             enabled: root.can-undo && !root.is-spinning;
                             clicked => { root.undo(); }
                         }
                         Button {
-                            text: root.lang-en ? "Redo" : "Ripeti";
+                            text: @tr("Redo");
                             enabled: root.can-redo && !root.is-spinning;
                             clicked => { root.redo(); }
                         }
                         Button {
-                            text: root.lang-en ? "Settings" : "Impostazioni";
-                            clicked => { root.settings-open = true; }
+                            text: @tr("Menu");
+                            primary: root.menu-open;
+                            clicked => { root.menu-open = !root.menu-open; }
                         }
                     }
                 }
@@ -283,7 +406,7 @@ export component MainWindow inherits Window {
                         y: parent.height - 46px;
                         height: 30px;
                         width: hover-txt.preferred-width + 20px;
-                        border-radius: 6px;
+                        border-radius: Tokens.radius-sm;
                         background: #101319cc;
                         border-width: 1px;
                         border-color: #ffffff30;
@@ -301,14 +424,12 @@ export component MainWindow inherits Window {
                         height: 44px;
                         x: (parent.width - self.width) / 2;
                         y: parent.height - 64px;
-                        border-radius: 8px;
+                        border-radius: Tokens.radius-md;
                         background: #14171ee0;
                         border-width: 1px;
                         border-color: #e6513c;
                         Text {
-                            text: root.lang-en
-                                ? "At least 2 active entries required"
-                                : "Servono almeno 2 voci attive";
+                            text: @tr("At least 2 active entries required");
                             color: #ffd5cf;
                             font-size: 13px;
                             horizontal-alignment: center;
@@ -321,7 +442,7 @@ export component MainWindow inherits Window {
                         y: 16px;
                         height: 32px;
                         width: status-txt.preferred-width + 24px;
-                        border-radius: 6px;
+                        border-radius: Tokens.radius-sm;
                         background: #2b2116e8;
                         border-width: 1px;
                         border-color: #f5a623;
@@ -335,12 +456,13 @@ export component MainWindow inherits Window {
                     }
                 }
 
-                // Right side panel (Entries / Aspect / History)
+                // Right side panel (Entries / Look / Results)
                 Rectangle {
-                    width: 370px;
-                    background: root.bg-panel;
+                    width: 410px;
+                    background: Tokens.bg-panel;
                     border-width: 1px;
-                    border-color: root.border-col;
+                    border-color: Tokens.border-col;
+                    animate background { duration: Tokens.dur-fast; easing: ease-out; }
 
                     VerticalBox {
                         padding: 12px;
@@ -352,19 +474,19 @@ export component MainWindow inherits Window {
                             Button {
                                 horizontal-stretch: 1;
                                 primary: root.active-tab == 0;
-                                text: root.lang-en ? "Entries" : "Voci";
+                                text: @tr("Entries");
                                 clicked => { root.active-tab = 0; }
                             }
                             Button {
                                 horizontal-stretch: 1;
                                 primary: root.active-tab == 1;
-                                text: root.lang-en ? "Look" : "Aspetto";
+                                text: @tr("Look");
                                 clicked => { root.active-tab = 1; }
                             }
                             Button {
                                 horizontal-stretch: 1;
                                 primary: root.active-tab == 2;
-                                text: root.lang-en ? "Results" : "Storico";
+                                text: @tr("Results");
                                 clicked => { root.active-tab = 2; }
                             }
                         }
@@ -377,8 +499,8 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 spacing: 6px;
                                 Text {
-                                    text: root.lang-en ? "Title" : "Titolo";
-                                    color: root.text-muted;
+                                    text: @tr("Title");
+                                    color: Tokens.text-muted;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                 }
@@ -394,7 +516,7 @@ export component MainWindow inherits Window {
                                 add-edit := LineEdit {
                                     horizontal-stretch: 1;
                                     text <=> root.new-entry-text;
-                                    placeholder-text: root.lang-en ? "Add entry or paste lines…" : "Aggiungi voce o incolla righe…";
+                                    placeholder-text: @tr("Add entry or paste lines…");
                                     accepted(val) => {
                                         root.add-entries(val);
                                         root.new-entry-text = "";
@@ -411,7 +533,7 @@ export component MainWindow inherits Window {
 
                             Text {
                                 text: root.entries-summary;
-                                color: root.text-muted;
+                                color: Tokens.text-muted;
                                 font-size: 12px;
                             }
 
@@ -419,16 +541,55 @@ export component MainWindow inherits Window {
                                 vertical-stretch: 1;
                                 for row[idx] in root.entries: Rectangle {
                                     height: 44px;
-                                    background: root.bg-card;
-                                    border-radius: 6px;
-                                    border-width: 1px;
-                                    border-color: root.border-col;
+                                    background: root.drag-from == idx ? Tokens.bg-panel : Tokens.bg-card;
+                                    border-radius: Tokens.radius-sm;
+                                    border-width: root.drag-target == idx && root.drag-from >= 0 && root.drag-from != idx ? 2px : 1px;
+                                    border-color: root.drag-target == idx && root.drag-from >= 0 && root.drag-from != idx ? Tokens.accent : Tokens.border-col;
+                                    animate border-color { duration: Tokens.dur-fast; easing: ease-out; }
 
                                     HorizontalLayout {
-                                        padding-left: 8px;
-                                        padding-right: 8px;
+                                        padding-left: 4px;
+                                        padding-right: 6px;
                                         spacing: 4px;
                                         alignment: stretch;
+
+                                        Rectangle {
+                                            width: 20px;
+                                            Text {
+                                                text: "⋮⋮";
+                                                color: Tokens.text-muted;
+                                                font-size: 12px;
+                                                horizontal-alignment: center;
+                                                vertical-alignment: center;
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: self.pressed ? grabbing : grab;
+                                                pointer-event(ev) => {
+                                                    if (ev.kind == PointerEventKind.down) {
+                                                        root.drag-from = idx;
+                                                        root.drag-target = idx;
+                                                    } else if (ev.kind == PointerEventKind.up) {
+                                                        if (root.drag-from >= 0 && root.drag-target >= 0 && root.drag-from != root.drag-target) {
+                                                            root.move-entry(root.drag-from, root.drag-target);
+                                                        }
+                                                        root.drag-from = -1;
+                                                        root.drag-target = -1;
+                                                    } else if (ev.kind == PointerEventKind.cancel) {
+                                                        root.drag-from = -1;
+                                                        root.drag-target = -1;
+                                                    }
+                                                }
+                                                moved => {
+                                                    if (self.pressed && root.drag-from == idx) {
+                                                        root.drag-target = clamp(
+                                                            idx + round((self.mouse-y - self.pressed-y) / 44px),
+                                                            0,
+                                                            max(0, root.entries.length - 1),
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
 
                                         CheckBox {
                                             checked: row.enabled;
@@ -442,45 +603,50 @@ export component MainWindow inherits Window {
                                         }
                                         if row.count > 0: Text {
                                             text: "×" + row.count;
-                                            color: root.accent;
+                                            color: Tokens.accent;
                                             font-size: 12px;
                                             vertical-alignment: center;
                                         }
                                         Button {
                                             text: "−";
-                                            width: 28px;
+                                            width: 26px;
                                             enabled: row.weight > 1;
                                             clicked => { root.step-entry-weight(idx, -1); }
                                         }
                                         Text {
                                             text: row.weight;
-                                            color: root.text-primary;
+                                            color: Tokens.text-primary;
                                             font-size: 12px;
-                                            width: 26px;
+                                            width: 24px;
                                             horizontal-alignment: center;
                                             vertical-alignment: center;
                                         }
                                         Button {
                                             text: "+";
-                                            width: 28px;
+                                            width: 26px;
                                             enabled: row.weight < 1000;
                                             clicked => { root.step-entry-weight(idx, 1); }
                                         }
                                         Button {
-                                            text: "↑";
+                                            text: "⧉";
                                             width: 26px;
+                                            clicked => { root.duplicate-entry(idx); }
+                                        }
+                                        Button {
+                                            text: "↑";
+                                            width: 24px;
                                             enabled: idx > 0;
                                             clicked => { root.move-entry-up(idx); }
                                         }
                                         Button {
                                             text: "↓";
-                                            width: 26px;
+                                            width: 24px;
                                             enabled: idx + 1 < root.entries.length;
                                             clicked => { root.move-entry-down(idx); }
                                         }
                                         Button {
                                             text: "✕";
-                                            width: 28px;
+                                            width: 26px;
                                             clicked => { root.remove-entry(idx); }
                                         }
                                     }
@@ -491,33 +657,60 @@ export component MainWindow inherits Window {
                                 spacing: 6px;
                                 Button {
                                     horizontal-stretch: 1;
-                                    text: root.lang-en ? "Show all" : "Mostra tutte";
+                                    text: @tr("Show all");
                                     clicked => { root.show-all-entries(); }
                                 }
                                 Button {
                                     horizontal-stretch: 1;
-                                    text: root.lang-en ? "Reset counts" : "Azzera";
+                                    text: @tr("Reset counts");
                                     clicked => { root.reset-all-counts(); }
                                 }
                                 Button {
                                     horizontal-stretch: 1;
-                                    text: root.lang-en ? "Shuffle" : "Mescola";
+                                    text: @tr("Shuffle");
                                     clicked => { root.shuffle-entries(); }
                                 }
                             }
                         }
 
-                        // Tab 1: Aspect / Look & Sounds
+                        // Tab 1: Look & Schema-driven Picker Settings
                         if root.active-tab == 1: VerticalLayout {
-                            spacing: 14px;
+                            spacing: 12px;
                             vertical-stretch: 1;
                             alignment: start;
+
+                            Text {
+                                text: @tr("Picker");
+                                color: Tokens.text-muted;
+                                font-size: 12px;
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                for p in root.pickers: VerticalLayout {
+                                    horizontal-stretch: 1;
+                                    spacing: 2px;
+                                    Button {
+                                        primary: p.active;
+                                        enabled: p.enabled && !root.is-spinning;
+                                        text: p.name;
+                                        clicked => { root.select-picker(p.id); }
+                                    }
+                                    if !p.enabled: Text {
+                                        text: p.reason;
+                                        color: Tokens.text-muted;
+                                        font-size: 10px;
+                                        horizontal-alignment: center;
+                                    }
+                                }
+                            }
+
+                            Rectangle { height: 1px; background: Tokens.border-col; }
 
                             VerticalLayout {
                                 spacing: 4px;
                                 Text {
-                                    text: (root.lang-en ? "Duration: " : "Durata: ") + root.spin-duration-secs + " s";
-                                    color: root.text-primary;
+                                    text: @tr("Duration: {} s", root.spin-duration-secs);
+                                    color: Tokens.text-primary;
                                     font-size: 13px;
                                 }
                                 Slider {
@@ -528,52 +721,86 @@ export component MainWindow inherits Window {
                                 }
                             }
 
-                            VerticalLayout {
+                            // Dynamic fields generated from active picker's SettingsSchema
+                            for f in root.picker-fields: VerticalLayout {
                                 spacing: 4px;
-                                Text {
-                                    text: (root.lang-en ? "Speed level: " : "Velocità: ") + root.wheel-speed;
-                                    color: root.text-primary;
-                                    font-size: 13px;
+                                if f.kind == 0: Switch {
+                                    text: f.label;
+                                    checked: f.bool-val;
+                                    toggled => { root.set-picker-bool(f.key, self.checked); }
                                 }
-                                Slider {
-                                    minimum: 1;
-                                    maximum: 10;
-                                    value: root.wheel-speed;
-                                    changed(v) => { root.set-wheel-speed(round(v)); }
+                                if f.kind == 1: VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: f.label + ": " + f.int-val;
+                                        color: Tokens.text-primary;
+                                        font-size: 13px;
+                                    }
+                                    Slider {
+                                        minimum: f.int-min;
+                                        maximum: f.int-max;
+                                        value: f.int-val;
+                                        changed(v) => { root.set-picker-int(f.key, round(v)); }
+                                    }
+                                }
+                                if f.kind == 2: VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: f.label + ": " + round(f.float-val * 100) / 100;
+                                        color: Tokens.text-primary;
+                                        font-size: 13px;
+                                    }
+                                    Slider {
+                                        minimum: f.float-min;
+                                        maximum: f.float-max;
+                                        value: f.float-val;
+                                        changed(v) => { root.set-picker-float(f.key, v); }
+                                    }
+                                }
+                                if f.kind == 3: VerticalLayout {
+                                    spacing: 4px;
+                                    Text {
+                                        text: f.label;
+                                        color: Tokens.text-primary;
+                                        font-size: 13px;
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 6px;
+                                        for opt in f.choices: Button {
+                                            horizontal-stretch: 1;
+                                            primary: opt.key == f.choice-selected;
+                                            text: opt.label;
+                                            clicked => { root.set-picker-choice(f.key, opt.key); }
+                                        }
+                                    }
                                 }
                             }
 
-                            Switch {
-                                text: root.lang-en ? "Idle rotation" : "Rotazione a riposo";
-                                checked: root.wheel-idle-spin;
-                                toggled => { root.set-wheel-idle-spin(self.checked); }
-                            }
-
-                            Rectangle { height: 1px; background: root.border-col; }
+                            Rectangle { height: 1px; background: Tokens.border-col; }
 
                             Text {
-                                text: root.lang-en ? "Sounds" : "Suoni";
-                                color: root.text-muted;
+                                text: @tr("Sounds");
+                                color: Tokens.text-muted;
                                 font-size: 12px;
                             }
                             Switch {
-                                text: root.lang-en ? "Spin start sound" : "Suono avvio";
+                                text: @tr("Spin start sound");
                                 checked: root.sound-start;
                                 toggled => { root.set-sound-enabled(0, self.checked); }
                             }
                             Switch {
-                                text: root.lang-en ? "Slice ticks" : "Click tacche";
+                                text: @tr("Slice ticks");
                                 checked: root.sound-ticks;
                                 toggled => { root.set-sound-enabled(1, self.checked); }
                             }
                             Switch {
-                                text: root.lang-en ? "Arrival chime" : "Suono arrivo";
+                                text: @tr("Arrival chime");
                                 checked: root.sound-end;
                                 toggled => { root.set-sound-enabled(2, self.checked); }
                             }
                         }
 
-                        // Tab 2: History
+                        // Tab 2: Results history
                         if root.active-tab == 2: VerticalLayout {
                             spacing: 8px;
                             vertical-stretch: 1;
@@ -581,13 +808,13 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 alignment: space-between;
                                 Text {
-                                    text: root.history.length + (root.lang-en ? " draws recorded" : " estrazioni");
-                                    color: root.text-muted;
+                                    text: @tr("{} draws recorded", root.history.length);
+                                    color: Tokens.text-muted;
                                     font-size: 12px;
                                     vertical-alignment: center;
                                 }
                                 Button {
-                                    text: root.lang-en ? "Clear" : "Svuota";
+                                    text: @tr("Clear");
                                     enabled: root.history.length > 0;
                                     clicked => { root.clear-history(); }
                                 }
@@ -597,22 +824,22 @@ export component MainWindow inherits Window {
                                 vertical-stretch: 1;
                                 for h in root.history: Rectangle {
                                     height: 52px;
-                                    background: root.bg-card;
-                                    border-radius: 6px;
+                                    background: Tokens.bg-card;
+                                    border-radius: Tokens.radius-sm;
                                     border-width: 1px;
-                                    border-color: root.border-col;
+                                    border-color: Tokens.border-col;
                                     VerticalLayout {
                                         padding: 8px;
                                         spacing: 2px;
                                         Text {
                                             text: h.text;
-                                            color: root.text-primary;
+                                            color: Tokens.text-primary;
                                             font-size: 13px;
                                             font-weight: 700;
                                         }
                                         Text {
                                             text: h.time-label + " · " + h.action-label;
-                                            color: root.text-muted;
+                                            color: Tokens.text-muted;
                                             font-size: 11px;
                                         }
                                     }
@@ -624,20 +851,62 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Result modal overlay
+        // In-window Menu dropdown (holds Preferences & About on every OS, including macOS)
+        if root.menu-open: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: transparent;
+            TouchArea { clicked => { root.menu-open = false; } }
+
+            Rectangle {
+                x: parent.width - 234px;
+                y: 52px;
+                width: 220px;
+                height: 92px;
+                background: Tokens.bg-panel;
+                border-radius: Tokens.radius-md;
+                border-width: 1px;
+                border-color: Tokens.border-col;
+                drop-shadow-blur: 14px;
+                drop-shadow-color: #00000060;
+
+                VerticalBox {
+                    padding: 8px;
+                    spacing: 6px;
+
+                    Button {
+                        text: @tr("Preferences (Ctrl+,)");
+                        clicked => {
+                            root.menu-open = false;
+                            root.settings-open = true;
+                        }
+                    }
+                    Button {
+                        text: @tr("About Sorte");
+                        clicked => {
+                            root.menu-open = false;
+                            root.about-open = true;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Result modal overlay (keyboard accessible via Tab / Enter / Esc)
         if root.result-open: Rectangle {
             width: 100%;
             height: 100%;
             background: #0a0c10b0;
+            animate background { duration: Tokens.dur-normal; easing: ease-out; }
             TouchArea { }
 
             Rectangle {
                 width: 440px;
                 height: 240px;
-                background: root.bg-panel;
-                border-radius: 14px;
+                background: Tokens.bg-panel;
+                border-radius: Tokens.radius-lg;
                 border-width: 1px;
-                border-color: root.border-col;
+                border-color: Tokens.border-col;
 
                 VerticalBox {
                     padding: 24px;
@@ -645,14 +914,14 @@ export component MainWindow inherits Window {
                     alignment: space-between;
 
                     Text {
-                        text: root.lang-en ? "Winner" : "Risultato";
-                        color: root.text-muted;
+                        text: @tr("Winner");
+                        color: Tokens.text-muted;
                         font-size: 13px;
                         horizontal-alignment: center;
                     }
                     Text {
                         text: root.result-winner;
-                        color: root.text-primary;
+                        color: Tokens.text-primary;
                         font-size: 28px;
                         font-weight: 800;
                         horizontal-alignment: center;
@@ -662,13 +931,14 @@ export component MainWindow inherits Window {
                         spacing: 8px;
                         Button {
                             horizontal-stretch: 1;
-                            primary: true;
-                            text: root.lang-en ? "Done" : "Fatto";
+                            primary: root.result-focus-idx == 0;
+                            text: @tr("Done");
                             clicked => { root.result-action(0); }
                         }
                         Button {
                             horizontal-stretch: 1;
-                            text: root.lang-en ? "Hide choice" : "Nascondi";
+                            primary: root.result-focus-idx == 1;
+                            text: @tr("Hide choice");
                             clicked => { root.result-action(1); }
                         }
                     }
@@ -676,12 +946,14 @@ export component MainWindow inherits Window {
                         spacing: 8px;
                         Button {
                             horizontal-stretch: 1;
-                            text: root.lang-en ? "Hide matches" : "Nascondi uguali";
+                            primary: root.result-focus-idx == 2;
+                            text: @tr("Hide all instances");
                             clicked => { root.result-action(2); }
                         }
                         Button {
                             horizontal-stretch: 1;
-                            text: root.lang-en ? "+1 Count" : "+1 Conteggio";
+                            primary: root.result-focus-idx == 3;
+                            text: @tr("Add count (+1)");
                             clicked => { root.result-action(3); }
                         }
                     }
@@ -694,15 +966,16 @@ export component MainWindow inherits Window {
             width: 100%;
             height: 100%;
             background: #0a0c10b0;
+            animate background { duration: Tokens.dur-normal; easing: ease-out; }
             TouchArea { clicked => { root.lists-open = false; } }
 
             Rectangle {
                 width: 480px;
                 height: 460px;
-                background: root.bg-panel;
-                border-radius: 14px;
+                background: Tokens.bg-panel;
+                border-radius: Tokens.radius-lg;
                 border-width: 1px;
-                border-color: root.border-col;
+                border-color: Tokens.border-col;
 
                 VerticalBox {
                     padding: 20px;
@@ -711,14 +984,14 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         alignment: space-between;
                         Text {
-                            text: root.lang-en ? "Saved lists" : "Liste salvate";
-                            color: root.text-primary;
+                            text: @tr("Saved lists");
+                            color: Tokens.text-primary;
                             font-size: 18px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Button {
-                            text: root.lang-en ? "Close" : "Chiudi";
+                            text: @tr("Close");
                             clicked => { root.lists-open = false; }
                         }
                     }
@@ -728,7 +1001,7 @@ export component MainWindow inherits Window {
                         LineEdit {
                             horizontal-stretch: 1;
                             text <=> root.new-list-title;
-                            placeholder-text: root.lang-en ? "New list name…" : "Nome nuova lista…";
+                            placeholder-text: @tr("New list name…");
                             accepted(t) => {
                                 root.create-list(t);
                                 root.new-list-title = "";
@@ -736,14 +1009,14 @@ export component MainWindow inherits Window {
                         }
                         Button {
                             primary: true;
-                            text: root.lang-en ? "New" : "Nuova";
+                            text: @tr("New");
                             clicked => {
                                 root.create-list(root.new-list-title);
                                 root.new-list-title = "";
                             }
                         }
                         Button {
-                            text: root.lang-en ? "Duplicate" : "Duplica";
+                            text: @tr("Duplicate");
                             clicked => { root.duplicate-list(); }
                         }
                     }
@@ -752,10 +1025,10 @@ export component MainWindow inherits Window {
                         vertical-stretch: 1;
                         for item in root.lists: Rectangle {
                             height: 48px;
-                            background: root.bg-card;
-                            border-radius: 6px;
+                            background: Tokens.bg-card;
+                            border-radius: Tokens.radius-sm;
                             border-width: 1px;
-                            border-color: item.active ? root.accent : root.border-col;
+                            border-color: item.active ? Tokens.accent : Tokens.border-col;
 
                             HorizontalLayout {
                                 padding: 8px;
@@ -781,20 +1054,21 @@ export component MainWindow inherits Window {
             }
         }
 
-        // Settings modal overlay
+        // Preferences modal overlay
         if root.settings-open: Rectangle {
             width: 100%;
             height: 100%;
             background: #0a0c10b0;
+            animate background { duration: Tokens.dur-normal; easing: ease-out; }
             TouchArea { clicked => { root.settings-open = false; } }
 
             Rectangle {
                 width: 460px;
-                height: 470px;
-                background: root.bg-panel;
-                border-radius: 14px;
+                height: 410px;
+                background: Tokens.bg-panel;
+                border-radius: Tokens.radius-lg;
                 border-width: 1px;
-                border-color: root.border-col;
+                border-color: Tokens.border-col;
 
                 VerticalBox {
                     padding: 20px;
@@ -803,14 +1077,14 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         alignment: space-between;
                         Text {
-                            text: root.lang-en ? "Preferences" : "Impostazioni";
-                            color: root.text-primary;
+                            text: @tr("Preferences");
+                            color: Tokens.text-primary;
                             font-size: 18px;
                             font-weight: 700;
                             vertical-alignment: center;
                         }
                         Button {
-                            text: root.lang-en ? "Close" : "Chiudi";
+                            text: @tr("Close");
                             clicked => { root.settings-open = false; }
                         }
                     }
@@ -818,27 +1092,27 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 6px;
                         Text {
-                            text: root.lang-en ? "Theme:" : "Tema:";
-                            color: root.text-muted;
+                            text: @tr("Theme:");
+                            color: Tokens.text-muted;
                             vertical-alignment: center;
                             width: 72px;
                         }
                         Button {
                             horizontal-stretch: 1;
                             primary: root.pref-theme == 0;
-                            text: root.lang-en ? "System" : "Sistema";
+                            text: @tr("System");
                             clicked => { root.set-pref-theme(0); }
                         }
                         Button {
                             horizontal-stretch: 1;
                             primary: root.pref-theme == 1;
-                            text: root.lang-en ? "Light" : "Chiaro";
+                            text: @tr("Light");
                             clicked => { root.set-pref-theme(1); }
                         }
                         Button {
                             horizontal-stretch: 1;
                             primary: root.pref-theme == 2;
-                            text: root.lang-en ? "Dark" : "Scuro";
+                            text: @tr("Dark");
                             clicked => { root.set-pref-theme(2); }
                         }
                     }
@@ -846,15 +1120,15 @@ export component MainWindow inherits Window {
                     HorizontalLayout {
                         spacing: 6px;
                         Text {
-                            text: root.lang-en ? "Language:" : "Lingua:";
-                            color: root.text-muted;
+                            text: @tr("Language:");
+                            color: Tokens.text-muted;
                             vertical-alignment: center;
                             width: 72px;
                         }
                         Button {
                             horizontal-stretch: 1;
                             primary: root.pref-lang == 0;
-                            text: root.lang-en ? "System" : "Sistema";
+                            text: @tr("System");
                             clicked => { root.set-pref-lang(0); }
                         }
                         Button {
@@ -874,8 +1148,8 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         spacing: 4px;
                         Text {
-                            text: (root.lang-en ? "Volume: " : "Volume: ") + root.pref-volume-pct + "%";
-                            color: root.text-primary;
+                            text: @tr("Volume: {}%", root.pref-volume-pct);
+                            color: Tokens.text-primary;
                             font-size: 13px;
                         }
                         Slider {
@@ -887,7 +1161,7 @@ export component MainWindow inherits Window {
                     }
 
                     Switch {
-                        text: root.lang-en ? "Reduce motion" : "Riduci animazioni";
+                        text: @tr("Reduce motion");
                         checked: root.pref-reduce-motion;
                         toggled => { root.set-pref-reduce-motion(self.checked); }
                     }
@@ -895,8 +1169,8 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         spacing: 4px;
                         Text {
-                            text: (root.lang-en ? "Audio trim: " : "Anticipo audio: ") + root.pref-trim-ms + " ms";
-                            color: root.text-primary;
+                            text: @tr("Audio trim: {} ms", root.pref-trim-ms);
+                            color: Tokens.text-primary;
                             font-size: 13px;
                         }
                         Slider {
@@ -906,11 +1180,67 @@ export component MainWindow inherits Window {
                             changed(v) => { root.set-pref-trim-ms(round(v)); }
                         }
                     }
+                }
+            }
+        }
+
+        // Dedicated About Sorte dialog (accessible from window Menu on every OS)
+        if root.about-open: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #0a0c10b0;
+            animate background { duration: Tokens.dur-normal; easing: ease-out; }
+            TouchArea { clicked => { root.about-open = false; } }
+
+            Rectangle {
+                width: 440px;
+                height: 310px;
+                background: Tokens.bg-panel;
+                border-radius: Tokens.radius-lg;
+                border-width: 1px;
+                border-color: Tokens.border-col;
+
+                VerticalBox {
+                    padding: 22px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: "Sorte";
+                            color: Tokens.text-primary;
+                            font-size: 20px;
+                            font-weight: 800;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: @tr("Close");
+                            clicked => { root.about-open = false; }
+                        }
+                    }
+
+                    Text {
+                        text: @tr("Version {}", root.app-version);
+                        color: Tokens.text-muted;
+                        font-size: 13px;
+                    }
+                    Text {
+                        text: @tr("Open source desktop random picker — GPL-3.0-only");
+                        color: Tokens.text-primary;
+                        font-size: 13px;
+                        wrap: word-wrap;
+                    }
+                    Text {
+                        text: @tr("Bundled fonts: Noto (SIL OFL 1.1). Powered by Rust, Slint, Vello & Kira (GPLv3-compatible licenses).");
+                        color: Tokens.text-muted;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                    }
 
                     HorizontalLayout {
                         alignment: center;
                         AboutSlint {
-                            height: 44px;
+                            height: 52px;
                         }
                     }
                 }

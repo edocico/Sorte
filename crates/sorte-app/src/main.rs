@@ -4,6 +4,7 @@
 
 mod controller;
 mod fonts;
+mod registry;
 
 use std::cell::RefCell;
 use std::env;
@@ -15,17 +16,20 @@ use anyhow::Context;
 use kurbo::Point;
 use slint::wgpu_30::WGPUConfiguration;
 use slint::winit_030::WinitWindowAccessor;
+#[cfg(not(target_os = "macos"))]
+use slint::winit_030::{EventResult, winit::event::WindowEvent};
 use slint::{
-    BackendSelector, ComponentHandle, GraphicsAPI, ModelRc, RenderingState, Rgba8Pixel, SharedPixelBuffer,
-    SharedString, Timer, TimerMode, VecModel,
+    BackendSelector, ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
 };
+#[cfg(target_os = "macos")]
+use slint::{GraphicsAPI, RenderingState};
 use sorte_audio::AudioController;
 use sorte_core::ResultAction;
 use sorte_pickers::{PointerEvent, PointerPhase, Viewport};
 use sorte_stage::{CpuStage, GpuConfig, StageConfig, VelloStage, init_gpu};
 use sorte_store::{Language, Store, ThemeMode};
 
-use crate::controller::AppController;
+use crate::controller::{AppController, PickerFieldKind};
 use crate::fonts::bundled_assets;
 
 mod slint_ui {
@@ -97,28 +101,52 @@ fn run() -> anyhow::Result<()> {
 
     let mut gpu_active = false;
     let mut backend_badge = "vello-cpu";
+    #[cfg(not(target_os = "macos"))]
+    let stage_slot: Rc<RefCell<Option<VelloStage>>> = Rc::new(RefCell::new(None));
 
     if use_gpu {
         match init_gpu(&GpuConfig { allow_cpu_adapter: false }) {
             Ok(gpu) => {
-                let mut selector = BackendSelector::new().require_wgpu_30(WGPUConfiguration::Manual {
-                    instance: gpu.instance,
-                    adapter: gpu.adapter,
-                    device: gpu.device,
-                    queue: gpu.queue,
-                });
-                if let Some(ref name) = cli.renderer {
-                    selector = selector.renderer_name(name.clone());
-                }
-                match selector.select() {
-                    Ok(()) => {
-                        gpu_active = true;
-                        backend_badge = "vello-gpu";
-                    }
+                #[cfg(not(target_os = "macos"))]
+                let vello_stage = match VelloStage::new(gpu.device.clone(), gpu.queue.clone(), StageConfig::default()) {
+                    Ok(stage) => Some(stage),
                     Err(err) => {
-                        eprintln!("wgpu backend selection failed ({err}); falling back to CPU renderer");
-                        select_cpu_backend(cli.renderer.as_deref())?;
+                        eprintln!("VelloStage init failed ({err}); falling back to CPU renderer");
+                        None
                     }
+                };
+
+                #[cfg(not(target_os = "macos"))]
+                let can_try_gpu = vello_stage.is_some();
+                #[cfg(target_os = "macos")]
+                let can_try_gpu = true;
+
+                if can_try_gpu {
+                    let mut selector = BackendSelector::new().require_wgpu_30(WGPUConfiguration::Manual {
+                        instance: gpu.instance,
+                        adapter: gpu.adapter,
+                        device: gpu.device,
+                        queue: gpu.queue,
+                    });
+                    if let Some(ref name) = cli.renderer {
+                        selector = selector.renderer_name(name.clone());
+                    }
+                    match selector.select() {
+                        Ok(()) => {
+                            gpu_active = true;
+                            backend_badge = "vello-gpu";
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                *stage_slot.borrow_mut() = vello_stage;
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("wgpu backend selection failed ({err}); falling back to CPU renderer");
+                            select_cpu_backend(cli.renderer.as_deref())?;
+                        }
+                    }
+                } else {
+                    select_cpu_backend(cli.renderer.as_deref())?;
                 }
             }
             Err(err) => {
@@ -147,6 +175,7 @@ fn run() -> anyhow::Result<()> {
     let ctrl = Rc::new(RefCell::new(ctrl));
 
     let ui = MainWindow::new().context("create Slint MainWindow")?;
+    ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     if let Some(ws) = ctrl.borrow().app_settings().window_size {
         ui.window().set_size(slint::PhysicalSize::new(ws.width, ws.height));
     }
@@ -156,7 +185,11 @@ fn run() -> anyhow::Result<()> {
     wire_callbacks(&ui, &ctrl, gpu_active);
 
     let _cpu_timer = if gpu_active {
+        #[cfg(not(target_os = "macos"))]
+        setup_winit_gpu_loop(&ui, &ctrl, &stage_slot);
+        #[cfg(target_os = "macos")]
         setup_gpu_notifier(&ui, &ctrl)?;
+        ui.window().request_redraw();
         None
     } else {
         Some(setup_cpu_timer(&ui, &ctrl))
@@ -164,13 +197,17 @@ fn run() -> anyhow::Result<()> {
 
     ui.run().context("run Slint event loop")?;
 
-    // Save remembered window size & flush pending autosaves cleanly on exit.
+    // Save remembered window size & flush pending autosaves cleanly before GPU/Slint teardown.
     let size = ui.window().size();
     ctrl.borrow_mut().set_window_size(size.width, size.height);
     if let Err(err) = ctrl.borrow().flush_storage() {
         eprintln!("warning: final flush failed: {err}");
     }
     ui.set_stage_image(slint::Image::default());
+    #[cfg(not(target_os = "macos"))]
+    {
+        *stage_slot.borrow_mut() = None;
+    }
     drop(ui);
     Ok(())
 }
@@ -186,6 +223,65 @@ fn select_cpu_backend(explicit_renderer: Option<&str>) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// On Linux and Windows, drive Vello from winit's `RedrawRequested` (never `set_rendering_notifier`,
+/// which causes `femtovg-wgpu` to rebuild pipelines every frame).
+#[cfg(not(target_os = "macos"))]
+fn setup_winit_gpu_loop(
+    ui: &MainWindow,
+    ctrl: &Rc<RefCell<AppController>>,
+    stage_slot: &Rc<RefCell<Option<VelloStage>>>,
+) {
+    let weak = ui.as_weak();
+    let ctrl_cb = Rc::clone(ctrl);
+    let stage_cb = Rc::clone(stage_slot);
+
+    ui.window().on_winit_window_event(move |window, event| {
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            return EventResult::Propagate;
+        }
+        let Some(win) = weak.upgrade() else {
+            return EventResult::Propagate;
+        };
+        let mut stage_ref = stage_cb.borrow_mut();
+        let Some(stage) = stage_ref.as_mut() else {
+            return EventResult::Propagate;
+        };
+
+        let refresh_mhz =
+            window.with_winit_window(|w| w.current_monitor().and_then(|mon| mon.refresh_rate_millihertz())).flatten();
+
+        let mut c = ctrl_cb.borrow_mut();
+        if let Some(mhz) = refresh_mhz {
+            c.set_nominal_hz(f64::from(mhz) / 1000.0);
+        }
+        let w = win.get_scene_px_w().max(1) as u32;
+        let h = win.get_scene_px_h().max(1) as u32;
+        let scale = f64::from(window.scale_factor()).max(1.0);
+        let vp = Viewport { width: w, height: h, scale };
+
+        if c.needs_render(vp) {
+            let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true, system_dark_hint());
+            match stage.render_frame(&frame) {
+                Ok(out) => {
+                    if let Ok(img) = slint::Image::try_from(out.texture) {
+                        win.set_stage_image(img);
+                    }
+                    if arrived {
+                        sync_ui(&win, &c);
+                    }
+                }
+                Err(err) => eprintln!("GPU render failed: {err}"),
+            }
+        }
+        if c.needs_animation() {
+            // Slint swallows `window.request_redraw()` inside `RedrawRequested`: re-arm via winit.
+            let _ = window.with_winit_window(|w| w.request_redraw());
+        }
+        EventResult::Propagate
+    });
+}
+
+#[cfg(target_os = "macos")]
 fn setup_gpu_notifier(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>) -> anyhow::Result<()> {
     let weak = ui.as_weak();
     let ctrl_cb = Rc::clone(ctrl);
@@ -205,15 +301,15 @@ fn setup_gpu_notifier(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>) -> any
                 let (Some(win), Some(s)) = (weak.upgrade(), stage.as_mut()) else {
                     return;
                 };
-                let _ = win.window().with_winit_window(|w| {
-                    if let Some(mon) = w.current_monitor()
-                        && let Some(mhz) = mon.refresh_rate_millihertz()
-                    {
-                        ctrl_cb.borrow_mut().set_nominal_hz(f64::from(mhz) / 1000.0);
-                    }
-                });
+                let refresh_mhz = win
+                    .window()
+                    .with_winit_window(|w| w.current_monitor().and_then(|mon| mon.refresh_rate_millihertz()))
+                    .flatten();
 
                 let mut c = ctrl_cb.borrow_mut();
+                if let Some(mhz) = refresh_mhz {
+                    c.set_nominal_hz(f64::from(mhz) / 1000.0);
+                }
                 let w = win.get_scene_px_w().max(1) as u32;
                 let h = win.get_scene_px_h().max(1) as u32;
                 let scale = f64::from(win.window().scale_factor()).max(1.0);
@@ -458,6 +554,32 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
+        ui.on_move_entry(move |from, to| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if from >= 0 && to >= 0 && ctrl.move_entry(from as usize, to as usize) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_duplicate_entry(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if idx >= 0 && ctrl.duplicate_entry(idx as usize) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
         ui.on_remove_entry(move |idx| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
@@ -510,6 +632,32 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
+        ui.on_select_picker(move |id| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.select_picker(id.as_str(), Instant::now()) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_select_picker_index(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if idx >= 0 && ctrl.select_picker_by_index(idx as usize, Instant::now()) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
         ui.on_set_spin_duration(move |secs| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
@@ -522,11 +670,12 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
-        ui.on_set_wheel_speed(move |lvl| {
+        ui.on_set_picker_bool(move |key, val| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if ctrl.set_wheel_speed(i64::from(lvl)) {
+            if ctrl.set_picker_bool(key.as_str(), val) {
                 sync_ui(&win, &ctrl);
+                request_draw(&win);
             }
         });
     }
@@ -534,10 +683,36 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
-        ui.on_set_wheel_idle_spin(move |enabled| {
+        ui.on_set_picker_int(move |key, val| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if ctrl.set_wheel_idle_spin(enabled) {
+            if ctrl.set_picker_int(key.as_str(), i64::from(val)) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_picker_float(move |key, val| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.set_picker_float(key.as_str(), f64::from(val)) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_picker_choice(move |key, val| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.set_picker_choice(key.as_str(), val.as_str()) {
                 sync_ui(&win, &ctrl);
                 request_draw(&win);
             }
@@ -580,6 +755,7 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
             };
             let mut ctrl = c.borrow_mut();
             ctrl.apply_result_action(action);
+            win.set_result_focus_idx(0);
             sync_ui(&win, &ctrl);
             request_draw(&win);
         });
@@ -744,8 +920,8 @@ fn handle_stage_pointer(
 fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
     let dark = ctrl.is_dark(system_dark_hint());
     let en = ctrl.is_english(system_en_hint());
-    ui.set_is_dark(dark);
-    ui.set_lang_en(en);
+    let _ = slint::select_bundled_translation(if en { "en" } else { "it" });
+    ui.invoke_apply_appearance(dark, ctrl.app_settings().reduce_motion);
     ui.set_stage_bg(if dark {
         slint::Color::from_rgb_u8(0x1E, 0x1F, 0x24)
     } else {
@@ -819,14 +995,102 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
         .collect();
     ui.set_history(ModelRc::new(VecModel::from(history_rows)));
 
+    let picker_rows: Vec<PickerOption> = ctrl
+        .picker_options(en)
+        .into_iter()
+        .map(|p| PickerOption {
+            id: SharedString::from(p.id),
+            name: SharedString::from(p.name),
+            enabled: p.enabled,
+            reason: SharedString::from(p.reason),
+            active: p.active,
+        })
+        .collect();
+    ui.set_pickers(ModelRc::new(VecModel::from(picker_rows)));
+
+    let field_rows: Vec<SchemaFieldRow> = ctrl
+        .picker_schema_fields(en)
+        .into_iter()
+        .map(|f| match f.kind {
+            PickerFieldKind::Bool(val) => SchemaFieldRow {
+                key: SharedString::from(f.key),
+                label: SharedString::from(f.label),
+                kind: 0,
+                bool_val: val,
+                int_val: 0,
+                int_min: 0,
+                int_max: 0,
+                float_val: 0.0,
+                float_min: 0.0,
+                float_max: 1.0,
+                float_step: 0.1,
+                choice_selected: SharedString::default(),
+                choices: ModelRc::default(),
+            },
+            PickerFieldKind::Int { value, min, max } => SchemaFieldRow {
+                key: SharedString::from(f.key),
+                label: SharedString::from(f.label),
+                kind: 1,
+                bool_val: false,
+                int_val: value as i32,
+                int_min: min as i32,
+                int_max: max as i32,
+                float_val: 0.0,
+                float_min: 0.0,
+                float_max: 1.0,
+                float_step: 0.1,
+                choice_selected: SharedString::default(),
+                choices: ModelRc::default(),
+            },
+            PickerFieldKind::Float { value, min, max, step } => SchemaFieldRow {
+                key: SharedString::from(f.key),
+                label: SharedString::from(f.label),
+                kind: 2,
+                bool_val: false,
+                int_val: 0,
+                int_min: 0,
+                int_max: 0,
+                float_val: value as f32,
+                float_min: min as f32,
+                float_max: max as f32,
+                float_step: step as f32,
+                choice_selected: SharedString::default(),
+                choices: ModelRc::default(),
+            },
+            PickerFieldKind::Choice { selected, options } => {
+                let choices: Vec<ChoiceOption> = options
+                    .into_iter()
+                    .map(|(key, label)| ChoiceOption { key: SharedString::from(key), label: SharedString::from(label) })
+                    .collect();
+                SchemaFieldRow {
+                    key: SharedString::from(f.key),
+                    label: SharedString::from(f.label),
+                    kind: 3,
+                    bool_val: false,
+                    int_val: 0,
+                    int_min: 0,
+                    int_max: 0,
+                    float_val: 0.0,
+                    float_min: 0.0,
+                    float_max: 1.0,
+                    float_step: 0.1,
+                    choice_selected: SharedString::from(selected),
+                    choices: ModelRc::new(VecModel::from(choices)),
+                }
+            }
+        })
+        .collect();
+    ui.set_picker_fields(ModelRc::new(VecModel::from(field_rows)));
+
     ui.set_spin_duration_secs(doc.settings.spin_duration_secs as i32);
-    ui.set_wheel_speed(ctrl.wheel_speed() as i32);
-    ui.set_wheel_idle_spin(ctrl.wheel_idle_spin());
     ui.set_sound_start(!matches!(doc.settings.sounds.start, sorte_core::SoundChoice::Off));
     ui.set_sound_ticks(!matches!(doc.settings.sounds.ticks, sorte_core::SoundChoice::Off));
     ui.set_sound_end(!matches!(doc.settings.sounds.end, sorte_core::SoundChoice::Off));
 
     if let Some(res) = ctrl.pending_result() {
+        if !ui.get_result_open() {
+            ui.set_result_focus_idx(0);
+        }
         ui.set_result_winner(SharedString::from(res.winner_text.as_str()));
         ui.set_result_open(true);
     } else {
@@ -862,7 +1126,6 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
 }
 
 fn system_dark_hint() -> bool {
-    // Default to Sorte's sleek dark canvas unless explicitly requested in preferences.
     true
 }
 

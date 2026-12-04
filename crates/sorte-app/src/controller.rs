@@ -1,5 +1,5 @@
 //! Headless application state machine connecting `sorte-core`, `sorte-store`,
-//! `sorte-pickers`/`sorte-wheel`, `sorte-anim::FrameClock`, and `sorte-audio`.
+//! `sorte-pickers` (via `PickerRegistry`), `sorte-anim::FrameClock`, and `sorte-audio`.
 
 use std::time::Instant;
 
@@ -9,16 +9,17 @@ use rand::seq::SliceRandom;
 use serde_json::{Value, json};
 use sorte_anim::clock::FrameClock;
 use sorte_core::{
-    Edit, Entry, ListDoc, ListId, ListSettings, Outcome, ResultAction, SPIN_DURATION_SECS, SoundChoice, WEIGHT_RANGE,
-    apply_result, draw, entries_from_lines, os_rng,
+    Edit, Entry, EntryId, ListDoc, ListId, ListSettings, Outcome, ResultAction, SPIN_DURATION_SECS, SoundChoice,
+    WEIGHT_RANGE, apply_result, draw, entries_from_lines, os_rng,
 };
 use sorte_pickers::{
-    Assets, Choreography, CosmeticRng, Frame, Gesture, ListView, Picker, PickerError, PointerEvent, Shown, SpinRequest,
-    Viewport,
+    Assets, Choreography, CosmeticRng, Frame, Gesture, ListView, Picker, PickerError, PointerEvent, SettingField,
+    Shown, SpinRequest, Viewport,
 };
 use sorte_stage::{DebugStats, draw_debug_overlay};
 use sorte_store::{AppSettings, AutosaveWorker, Language, ListSummary, Store, StoreError, ThemeMode, WindowSize};
-use sorte_wheel::{IDLE_SPIN_SETTING, SPEED_SETTING, WheelPicker};
+
+use crate::registry::PickerRegistry;
 
 const STARTER_ITEMS: [&str; 6] = ["Pizza", "Sushi", "Pasta", "Hamburger", "Insalata", "Ramen"];
 
@@ -29,6 +30,41 @@ pub struct PendingResult {
     pub outcome: Outcome,
     /// Display text for the drawn entry.
     pub winner_text: String,
+}
+
+/// Registered picker summary prepared for UI display and selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PickerOptionView {
+    /// Stable picker identifier.
+    pub id: String,
+    /// Localized picker name.
+    pub name: String,
+    /// Whether this picker supports the current list's enabled entry count.
+    pub enabled: bool,
+    /// Localized explanation when disabled.
+    pub reason: String,
+    /// Whether this picker is active on the current list.
+    pub active: bool,
+}
+
+/// Typed schema-driven setting value for rendering the Aspetto panel generically.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PickerFieldKind {
+    Bool(bool),
+    Int { value: i64, min: i64, max: i64 },
+    Float { value: f64, min: f64, max: f64, step: f64 },
+    Choice { selected: String, options: Vec<(String, String)> },
+}
+
+/// Schema field + current validated value rendered by the Aspetto panel.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PickerFieldView {
+    /// JSON key inside `ListDoc::picker_settings`.
+    pub key: String,
+    /// Localized field label.
+    pub label: String,
+    /// Typed field metadata and validated current value.
+    pub kind: PickerFieldKind,
 }
 
 /// Active choreography state while a spin is in flight.
@@ -52,6 +88,7 @@ pub struct AppController {
     undo_stack: Vec<Edit>,
     redo_stack: Vec<Edit>,
 
+    registry: PickerRegistry,
     picker: Box<dyn Picker>,
     assets: Assets,
     clock: FrameClock,
@@ -83,7 +120,7 @@ impl AppController {
         let mut app_settings = store.load_settings()?;
         let scan = store.scan_lists()?;
 
-        let mut status_banner = if scan.corrupt.is_empty() {
+        let status_banner = if scan.corrupt.is_empty() {
             None
         } else {
             Some(format!("{} corrupt list file(s) ignored", scan.corrupt.len()))
@@ -108,7 +145,10 @@ impl AppController {
 
         let summaries = store.scan_lists().map(|s| s.lists).unwrap_or_else(|_| vec![ListSummary::from_doc(&doc)]);
         let autosave = AutosaveWorker::new(store.clone());
-        let mut ctrl = Self {
+        let registry = PickerRegistry::default();
+        let picker = registry.instantiate_or_default(&doc.picker);
+
+        Ok(Self {
             store,
             autosave,
             app_settings,
@@ -116,7 +156,8 @@ impl AppController {
             doc,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
-            picker: Box::new(WheelPicker::new()),
+            registry,
+            picker,
             assets,
             clock: FrameClock::new(),
             audio,
@@ -129,12 +170,10 @@ impl AppController {
             show_debug_overlay: false,
             dropped_frames: 0,
             hover_label: None,
-            status_banner: None,
+            status_banner,
             active_spin: None,
             pending_result: None,
-        };
-        ctrl.status_banner = status_banner.take();
-        Ok(ctrl)
+        })
     }
 
     /// Returns the currently active [`ListDoc`].
@@ -157,7 +196,7 @@ impl AppController {
         self.active_spin.is_some()
     }
 
-    /// Returns `true` when the active picker can currently stage the list (`>= 2` enabled entries).
+    /// Returns `true` when the active picker can currently stage the list.
     pub fn can_spin(&self) -> bool {
         self.picker.meta().accepts(self.doc.visible_entries().count()).is_ok()
     }
@@ -198,16 +237,132 @@ impl AppController {
         self.set_debug_overlay(!self.show_debug_overlay);
     }
 
-    /// Returns the current wheel speed level (`1..=10`).
-    pub fn wheel_speed(&self) -> i64 {
-        let validated = self.picker.settings_schema().validate(&self.doc.picker_settings);
-        validated.int(&SPEED_SETTING)
+    /// Returns registered pickers and their eligibility for the current list's active entries.
+    pub fn picker_options(&self, en: bool) -> Vec<PickerOptionView> {
+        let lang = ui_lang(en);
+        let count = self.doc.visible_entries().count();
+        self.registry
+            .all()
+            .iter()
+            .map(|entry| {
+                let meta = entry.meta();
+                let (enabled, reason) = match meta.accepts(count) {
+                    Ok(()) => (true, String::new()),
+                    Err(_) => (false, format_entry_range_reason(meta.entries.clone(), en)),
+                };
+                PickerOptionView {
+                    id: meta.id.to_owned(),
+                    name: meta.name.get(lang).to_owned(),
+                    enabled,
+                    reason,
+                    active: meta.id == self.picker.meta().id,
+                }
+            })
+            .collect()
     }
 
-    /// Returns whether gentle idle spin is active for the current list.
-    pub fn wheel_idle_spin(&self) -> bool {
-        let validated = self.picker.settings_schema().validate(&self.doc.picker_settings);
-        validated.bool(&IDLE_SPIN_SETTING)
+    /// Generates UI field descriptors from the active picker's [`sorte_pickers::SettingsSchema`].
+    pub fn picker_schema_fields(&self, en: bool) -> Vec<PickerFieldView> {
+        let lang = ui_lang(en);
+        let schema = self.picker.settings_schema();
+        let validated = schema.validate(&self.doc.picker_settings);
+        schema
+            .fields()
+            .iter()
+            .map(|field| {
+                let kind = match field {
+                    SettingField::Bool(f) => PickerFieldKind::Bool(validated.bool(f)),
+                    SettingField::Int(f) => PickerFieldKind::Int { value: validated.int(f), min: f.min, max: f.max },
+                    SettingField::Float(f) => {
+                        PickerFieldKind::Float { value: validated.float(f), min: f.min, max: f.max, step: f.step }
+                    }
+                    SettingField::Choice(f) => PickerFieldKind::Choice {
+                        selected: validated.choice(f).to_owned(),
+                        options: f.options.iter().map(|o| (o.key.to_owned(), o.label.get(lang).to_owned())).collect(),
+                    },
+                };
+                PickerFieldView { key: field.key().to_owned(), label: field.label().get(lang).to_owned(), kind }
+            })
+            .collect()
+    }
+
+    /// Switches the active list's picker (undoable) when compatible with the current entry count.
+    pub fn select_picker(&mut self, id: &str, now: Instant) -> bool {
+        if self.is_spinning() || self.picker.meta().id == id {
+            return false;
+        }
+        let Some(entry) = self.registry.find(id) else {
+            return false;
+        };
+        if entry.meta().accepts(self.doc.visible_entries().count()).is_err() {
+            return false;
+        }
+        let settings = self.doc.picker_settings.clone();
+        if self.apply_edit(Edit::SetPicker { picker: id.to_owned(), settings }) {
+            self.rest = 0.0;
+            self.idle_since = now;
+            return true;
+        }
+        false
+    }
+
+    /// Selects the registered picker at zero-based shortcut index (`Ctrl+1` => `0`).
+    pub fn select_picker_by_index(&mut self, idx: usize, now: Instant) -> bool {
+        let Some(id) = self.registry.get(idx).map(|e| e.meta().id) else {
+            return false;
+        };
+        self.select_picker(id, now)
+    }
+
+    /// Updates a boolean picker setting defined in the active picker's schema.
+    pub fn set_picker_bool(&mut self, key: &str, value: bool) -> bool {
+        let schema = self.picker.settings_schema();
+        let Some(SettingField::Bool(_)) = schema.fields().iter().find(|f| f.key() == key) else {
+            return false;
+        };
+        self.update_picker_setting_value(key, json!(value))
+    }
+
+    /// Updates an integer picker setting defined in the active picker's schema.
+    pub fn set_picker_int(&mut self, key: &str, value: i64) -> bool {
+        let schema = self.picker.settings_schema();
+        let Some(SettingField::Int(f)) = schema.fields().iter().find(|f| f.key() == key) else {
+            return false;
+        };
+        self.update_picker_setting_value(key, json!(value.clamp(f.min, f.max)))
+    }
+
+    /// Updates a float picker setting defined in the active picker's schema.
+    pub fn set_picker_float(&mut self, key: &str, value: f64) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
+        let schema = self.picker.settings_schema();
+        let Some(SettingField::Float(f)) = schema.fields().iter().find(|f| f.key() == key) else {
+            return false;
+        };
+        self.update_picker_setting_value(key, json!(value.clamp(f.min, f.max)))
+    }
+
+    /// Updates a choice picker setting defined in the active picker's schema.
+    pub fn set_picker_choice(&mut self, key: &str, value: &str) -> bool {
+        let schema = self.picker.settings_schema();
+        let Some(SettingField::Choice(f)) = schema.fields().iter().find(|f| f.key() == key) else {
+            return false;
+        };
+        if !f.options.iter().any(|o| o.key == value) {
+            return false;
+        }
+        self.update_picker_setting_value(key, json!(value))
+    }
+
+    fn update_picker_setting_value(&mut self, key: &str, new_val: Value) -> bool {
+        let mut obj = self.doc.picker_settings.as_object().cloned().unwrap_or_default();
+        if obj.get(key) == Some(&new_val) {
+            return false;
+        }
+        obj.insert(key.to_owned(), new_val);
+        self.apply_edit(Edit::SetPickerSettings(Value::Object(obj)))
     }
 
     /// Returns `true` when frames must continue ticking (spinning or idle animation).
@@ -239,6 +394,7 @@ impl AppController {
             Ok(inverse) => {
                 self.undo_stack.push(inverse);
                 self.redo_stack.clear();
+                self.sync_picker_instance();
                 self.invalidate_scene_and_save();
                 true
             }
@@ -257,6 +413,7 @@ impl AppController {
         match edit.apply(&mut self.doc) {
             Ok(redo_edit) => {
                 self.redo_stack.push(redo_edit);
+                self.sync_picker_instance();
                 self.invalidate_scene_and_save();
                 true
             }
@@ -275,6 +432,7 @@ impl AppController {
         match edit.apply(&mut self.doc) {
             Ok(undo_edit) => {
                 self.undo_stack.push(undo_edit);
+                self.sync_picker_instance();
                 self.invalidate_scene_and_save();
                 true
             }
@@ -343,6 +501,18 @@ impl AppController {
         self.apply_edit(Edit::MoveEntry { from, to })
     }
 
+    /// Duplicates the entry at `index` right after itself with a fresh id and zero count.
+    pub fn duplicate_entry(&mut self, index: usize) -> bool {
+        if self.is_spinning() {
+            return false;
+        }
+        let Some(orig) = self.doc.entries.get(index) else {
+            return false;
+        };
+        let copy = Entry { id: EntryId::random(), count: 0, ..orig.clone() };
+        self.apply_edit(Edit::InsertEntries { at: index + 1, entries: vec![copy] })
+    }
+
     /// Removes entry at `index`.
     pub fn remove_entry(&mut self, index: usize) -> bool {
         if index >= self.doc.entries.len() {
@@ -387,27 +557,6 @@ impl AppController {
         }
         let next = ListSettings { spin_duration_secs: clamped, ..self.doc.settings.clone() };
         self.apply_edit(Edit::SetSettings(next))
-    }
-
-    /// Updates wheel speed level (`1..=10`).
-    pub fn set_wheel_speed(&mut self, level: i64) -> bool {
-        let clamped = level.clamp(SPEED_SETTING.min, SPEED_SETTING.max);
-        if clamped == self.wheel_speed() {
-            return false;
-        }
-        let mut obj = self.doc.picker_settings.as_object().cloned().unwrap_or_default();
-        obj.insert("speed".to_owned(), json!(clamped));
-        self.apply_edit(Edit::SetPickerSettings(Value::Object(obj)))
-    }
-
-    /// Enables or disables gentle idle rotation.
-    pub fn set_wheel_idle_spin(&mut self, enabled: bool) -> bool {
-        if enabled == self.wheel_idle_spin() {
-            return false;
-        }
-        let mut obj = self.doc.picker_settings.as_object().cloned().unwrap_or_default();
-        obj.insert("idle_spin".to_owned(), json!(enabled));
-        self.apply_edit(Edit::SetPickerSettings(Value::Object(obj)))
     }
 
     /// Enables or disables one sound slot (`0 = start`, `1 = ticks`, `2 = end`).
@@ -567,7 +716,7 @@ impl AppController {
         Ok(())
     }
 
-    /// Creates, saves, and activates a new empty (or titled) list.
+    /// Creates, saves, and activates a new list with 2 placeholder entries.
     pub fn create_new_list(&mut self, title: String, now: Instant) -> Result<(), StoreError> {
         if self.is_spinning() {
             return Ok(());
@@ -805,6 +954,13 @@ impl AppController {
         self.prepared = true;
     }
 
+    fn sync_picker_instance(&mut self) {
+        if self.picker.meta().id != self.doc.picker {
+            self.picker = self.registry.instantiate_or_default(&self.doc.picker);
+            self.prepared = false;
+        }
+    }
+
     fn invalidate_scene_and_save(&mut self) {
         self.prepared = false;
         self.scene_dirty = true;
@@ -820,6 +976,7 @@ impl AppController {
         self.hover_label = None;
         self.rest = 0.0;
         self.idle_since = now;
+        self.picker = self.registry.instantiate_or_default(&self.doc.picker);
         self.prepared = false;
         self.scene_dirty = true;
         self.app_settings.active_list_id = Some(self.doc.id);
@@ -831,13 +988,24 @@ impl AppController {
         if let Ok(scan) = self.store.scan_lists() {
             self.summaries = scan.lists;
         }
-        // Keep unsaved in-memory edits visible in list summary right away before debounce fires.
         if let Some(pos) = self.summaries.iter().position(|s| s.id == self.doc.id) {
             self.summaries[pos] = ListSummary::from_doc(&self.doc);
         } else {
             self.summaries.insert(0, ListSummary::from_doc(&self.doc));
         }
         self.summaries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    }
+}
+
+fn ui_lang(en: bool) -> sorte_pickers::Language {
+    if en { sorte_pickers::Language::English } else { sorte_pickers::Language::Italian }
+}
+
+fn format_entry_range_reason(range: std::ops::RangeInclusive<usize>, en: bool) -> String {
+    if en {
+        format!("Needs {}–{} entries", range.start(), range.end())
+    } else {
+        format!("Richiede {}–{} voci", range.start(), range.end())
     }
 }
 
@@ -912,7 +1080,6 @@ mod tests {
         assert!(ctrl.start_spin(None, start));
         assert!(ctrl.is_spinning());
 
-        // Step first spin frame to anchor the clock, then request manual stop.
         let mut t = start + Duration::from_millis(16);
         let (_, arrived) = ctrl.step_frame(t, vp, "vello-cpu", false, true);
         assert!(!arrived);
@@ -920,7 +1087,6 @@ mod tests {
         let target_before_stop = ctrl.active_spin.as_ref().unwrap().outcome.selected;
         assert!(ctrl.stop_spin(t));
 
-        // Step until arrival completes.
         let mut finished = false;
         for _ in 0..300 {
             t += Duration::from_millis(16);
@@ -941,7 +1107,6 @@ mod tests {
         assert_eq!(ctrl.doc().history.len(), 1);
         assert_eq!(ctrl.doc().visible_entries().count(), 5);
 
-        // Undoing HideChoice brings the hidden entry back while preserving history.
         assert!(ctrl.undo());
         assert_eq!(ctrl.doc().visible_entries().count(), 6);
         assert_eq!(ctrl.doc().history.len(), 1);
@@ -962,5 +1127,73 @@ mod tests {
         ctrl.delete_list(first_id, now).expect("delete first");
         assert_ne!(ctrl.doc().id, first_id);
         assert_eq!(ctrl.summaries().len(), 1);
+    }
+
+    #[test]
+    fn schema_driven_picker_settings_and_registry_selection_undo_cleanly() {
+        let (_dir, mut ctrl, now) = test_ctrl();
+
+        let opts = ctrl.picker_options(true);
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].id, "wheel");
+        assert!(opts[0].active);
+        assert!(opts[0].enabled);
+
+        let fields = ctrl.picker_schema_fields(false);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0].key, "speed");
+        assert_eq!(fields[0].kind, PickerFieldKind::Int { value: 5, min: 1, max: 10 });
+        assert_eq!(fields[1].key, "idle_spin");
+        assert_eq!(fields[1].kind, PickerFieldKind::Bool(false));
+
+        assert!(ctrl.set_picker_int("speed", 9));
+        assert!(ctrl.set_picker_bool("idle_spin", true));
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        let _ = ctrl.step_frame(now, vp, "vello-cpu", false, true);
+        assert!(ctrl.needs_animation());
+
+        let fields_after = ctrl.picker_schema_fields(true);
+        assert_eq!(fields_after[0].kind, PickerFieldKind::Int { value: 9, min: 1, max: 10 });
+        assert_eq!(fields_after[1].kind, PickerFieldKind::Bool(true));
+
+        assert!(ctrl.undo());
+        let _ = ctrl.step_frame(now, vp, "vello-cpu", false, true);
+        assert!(!ctrl.needs_animation());
+        assert!(ctrl.undo());
+        assert_eq!(ctrl.picker_schema_fields(true)[0].kind, PickerFieldKind::Int { value: 5, min: 1, max: 10 });
+
+        assert!(!ctrl.select_picker_by_index(0, now)); // already active
+        assert!(!ctrl.select_picker_by_index(4, now)); // no picker #5
+    }
+
+    #[test]
+    fn duplicate_and_move_entry_support_undo_and_redo() {
+        let (_dir, mut ctrl, _now) = test_ctrl();
+        assert_eq!(ctrl.doc().entries.len(), 6);
+        let first_text = ctrl.doc().entries[0].text.clone();
+        let first_id = ctrl.doc().entries[0].id;
+
+        assert!(ctrl.duplicate_entry(0));
+        assert_eq!(ctrl.doc().entries.len(), 7);
+        assert_eq!(ctrl.doc().entries[1].text, first_text);
+        assert_ne!(ctrl.doc().entries[1].id, first_id);
+        assert_eq!(ctrl.doc().entries[1].count, 0);
+
+        let dup_id = ctrl.doc().entries[1].id;
+        assert!(ctrl.move_entry(1, 3));
+        assert_eq!(ctrl.doc().entries[3].id, dup_id);
+
+        assert!(ctrl.undo());
+        assert_eq!(ctrl.doc().entries[1].id, dup_id);
+        assert!(ctrl.undo());
+        assert_eq!(ctrl.doc().entries.len(), 6);
+
+        assert!(ctrl.redo());
+        assert_eq!(ctrl.doc().entries.len(), 7);
+        assert_eq!(ctrl.doc().entries[1].id, dup_id);
+        assert!(ctrl.redo());
+        assert_eq!(ctrl.doc().entries[3].id, dup_id);
+
+        assert!(!ctrl.duplicate_entry(99));
     }
 }

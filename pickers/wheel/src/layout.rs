@@ -3,7 +3,7 @@
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
-use kurbo::{Affine, Arc as KurboArc, BezPath, Circle, PathEl, Point, Shape, Stroke, Vec2};
+use kurbo::{Affine, Arc as KurboArc, BezPath, Circle, Point, Shape, Stroke, Vec2};
 use peniko::Color;
 use sorte_core::EntryId;
 use sorte_pickers::{Assets, DisplayList, Frame, ListView, Picture, TextStyle, Viewport};
@@ -305,16 +305,9 @@ fn wedge_path(radius: f64, start: f64, span: f64) -> BezPath {
     let mut path = BezPath::new();
     let arc = KurboArc::new(Point::ORIGIN, Vec2::new(radius, radius), start, span, 0.0);
     path.move_to(Point::ORIGIN);
-    let mut first = true;
+    path.line_to(Point::new(radius * start.cos(), radius * start.sin()));
     for el in arc.append_iter(0.05) {
-        if first {
-            if let PathEl::MoveTo(pt) = el {
-                path.line_to(pt);
-            }
-            first = false;
-        } else {
-            path.push(el);
-        }
+        path.push(el);
     }
     path.close_path();
     path

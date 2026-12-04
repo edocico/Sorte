@@ -17,7 +17,7 @@ use crate::AudioError;
 use crate::backend::{AudioAnchor, TelemetryBackendSettings, TelemetryCpalBackend};
 use crate::synth::{synth_arrive_sound, synth_ratchet_sound, synth_start_sound, synth_tick_sound};
 
-const INTERNAL_BUFFER_FRAMES: usize = 64;
+const INTERNAL_BUFFER_FRAMES: usize = 32;
 const MIN_LOOKAHEAD_S: f64 = 0.200;
 const OFFSET_WINDOW_S: f64 = 2.0;
 const DRIFT_THRESHOLD_S: f64 = 0.003;
