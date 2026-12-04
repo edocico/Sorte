@@ -7,6 +7,21 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+kurbo.workspace = true
+peniko.workspace = true
+pollster.workspace = true
+sorte-anim.workspace = true
+sorte-pickers.workspace = true
+thiserror.workspace = true
+vello.workspace = true
+vello_cpu.workspace = true
+wgpu.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+sorte-core.workspace = true
+sorte-wheel.workspace = true
 
 [lints]
 workspace = true

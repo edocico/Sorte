@@ -1,4 +1,872 @@
-//! The Sorte app: the Slint UI and the controller (state, undo and redo, the spin cycle,
-//! the picker registry).
+//! Sorte desktop entry point: GPU/CPU stage initialization, Slint UI wiring, and render loop.
+#![deny(unsafe_code)]
+#![warn(missing_docs)]
 
-fn main() {}
+mod controller;
+mod fonts;
+
+use std::cell::RefCell;
+use std::env;
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use anyhow::Context;
+use kurbo::Point;
+use slint::wgpu_30::WGPUConfiguration;
+use slint::winit_030::WinitWindowAccessor;
+use slint::{
+    BackendSelector, ComponentHandle, GraphicsAPI, ModelRc, RenderingState, Rgba8Pixel, SharedPixelBuffer,
+    SharedString, Timer, TimerMode, VecModel,
+};
+use sorte_audio::AudioController;
+use sorte_core::ResultAction;
+use sorte_pickers::{PointerEvent, PointerPhase, Viewport};
+use sorte_stage::{CpuStage, GpuConfig, StageConfig, VelloStage, init_gpu};
+use sorte_store::{Language, Store, ThemeMode};
+
+use crate::controller::AppController;
+use crate::fonts::bundled_assets;
+
+mod slint_ui {
+    #![allow(missing_docs, missing_debug_implementations, clippy::all)]
+    slint::include_modules!();
+}
+use slint_ui::*;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackendPreference {
+    Auto,
+    Cpu,
+}
+
+struct CliArgs {
+    backend: BackendPreference,
+    renderer: Option<String>,
+    overlay: bool,
+}
+
+impl CliArgs {
+    fn parse() -> Result<Self, String> {
+        let mut backend = match env::var("SORTE_BACKEND").as_deref() {
+            Ok("cpu") => BackendPreference::Cpu,
+            _ => BackendPreference::Auto,
+        };
+        let mut renderer = None;
+        let mut overlay = false;
+
+        let mut args = env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "-h" | "--help" => {
+                    println!("Uso: sorte [--cpu] [--renderer skia|femtovg|software|skia-software] [--overlay]");
+                    std::process::exit(0);
+                }
+                "--cpu" => backend = BackendPreference::Cpu,
+                "--overlay" => overlay = true,
+                "--renderer" => {
+                    let val = args.next().ok_or_else(|| "--renderer requires a value".to_owned())?;
+                    renderer = Some(match val.as_str() {
+                        "skia" => "skia-wgpu".to_owned(),
+                        "femtovg" => "femtovg-wgpu".to_owned(),
+                        other => other.to_owned(),
+                    });
+                }
+                other => return Err(format!("unknown option: {other}")),
+            }
+        }
+        Ok(Self { backend, renderer, overlay })
+    }
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("sorte: {err:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run() -> anyhow::Result<()> {
+    let cli = CliArgs::parse().map_err(anyhow::Error::msg)?;
+
+    let use_gpu =
+        cli.backend != BackendPreference::Cpu && !matches!(cli.renderer.as_deref(), Some("software" | "skia-software"));
+
+    let mut gpu_active = false;
+    let mut backend_badge = "vello-cpu";
+
+    if use_gpu {
+        match init_gpu(&GpuConfig { allow_cpu_adapter: false }) {
+            Ok(gpu) => {
+                let mut selector = BackendSelector::new().require_wgpu_30(WGPUConfiguration::Manual {
+                    instance: gpu.instance,
+                    adapter: gpu.adapter,
+                    device: gpu.device,
+                    queue: gpu.queue,
+                });
+                if let Some(ref name) = cli.renderer {
+                    selector = selector.renderer_name(name.clone());
+                }
+                match selector.select() {
+                    Ok(()) => {
+                        gpu_active = true;
+                        backend_badge = "vello-gpu";
+                    }
+                    Err(err) => {
+                        eprintln!("wgpu backend selection failed ({err}); falling back to CPU renderer");
+                        select_cpu_backend(cli.renderer.as_deref())?;
+                    }
+                }
+            }
+            Err(err) => {
+                eprintln!("GPU unavailable ({err}); falling back to CPU renderer");
+                select_cpu_backend(cli.renderer.as_deref())?;
+            }
+        }
+    } else {
+        select_cpu_backend(cli.renderer.as_deref())?;
+    }
+
+    let store = Store::open_default().context("open Sorte store")?;
+    let initial_settings = store.load_settings().unwrap_or_default();
+    let (audio, audio_err) =
+        AudioController::new_best_effort(f64::from(initial_settings.audio_trim_ms), initial_settings.master_volume);
+    if let Some(err) = audio_err {
+        eprintln!("audio unavailable ({err}); continuing muted");
+    }
+
+    let assets = bundled_assets().context("load bundled fonts")?;
+    let now = Instant::now();
+    let mut ctrl = AppController::new(store, audio, assets, now).context("initialize controller")?;
+    if cli.overlay {
+        ctrl.set_debug_overlay(true);
+    }
+    let ctrl = Rc::new(RefCell::new(ctrl));
+
+    let ui = MainWindow::new().context("create Slint MainWindow")?;
+    if let Some(ws) = ctrl.borrow().app_settings().window_size {
+        ui.window().set_size(slint::PhysicalSize::new(ws.width, ws.height));
+    }
+    ui.set_backend_badge(backend_badge.into());
+    sync_ui(&ui, &ctrl.borrow());
+
+    wire_callbacks(&ui, &ctrl, gpu_active);
+
+    let _cpu_timer = if gpu_active {
+        setup_gpu_notifier(&ui, &ctrl)?;
+        None
+    } else {
+        Some(setup_cpu_timer(&ui, &ctrl))
+    };
+
+    ui.run().context("run Slint event loop")?;
+
+    // Save remembered window size & flush pending autosaves cleanly on exit.
+    let size = ui.window().size();
+    ctrl.borrow_mut().set_window_size(size.width, size.height);
+    if let Err(err) = ctrl.borrow().flush_storage() {
+        eprintln!("warning: final flush failed: {err}");
+    }
+    Ok(())
+}
+
+fn select_cpu_backend(explicit_renderer: Option<&str>) -> anyhow::Result<()> {
+    let preferred = explicit_renderer.unwrap_or("skia-software");
+    if BackendSelector::new().renderer_name(preferred.to_owned()).select().is_err() {
+        BackendSelector::new()
+            .renderer_name("software".to_owned())
+            .select()
+            .map_err(|e| anyhow::anyhow!("CPU renderer selection failed: {e}"))?;
+    }
+    Ok(())
+}
+
+fn setup_gpu_notifier(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>) -> anyhow::Result<()> {
+    let weak = ui.as_weak();
+    let ctrl_cb = Rc::clone(ctrl);
+    let mut stage: Option<VelloStage> = None;
+
+    ui.window()
+        .set_rendering_notifier(move |state, api| {
+            let Some(win) = weak.upgrade() else {
+                return;
+            };
+            match state {
+                RenderingState::RenderingSetup => {
+                    if let GraphicsAPI::WGPU30 { device, queue, .. } = api {
+                        match VelloStage::new(device.clone(), queue.clone(), StageConfig::default()) {
+                            Ok(s) => stage = Some(s),
+                            Err(err) => eprintln!("VelloStage init failed: {err}"),
+                        }
+                    }
+                }
+                RenderingState::BeforeRendering => {
+                    let Some(s) = stage.as_mut() else {
+                        return;
+                    };
+                    let _ = win.window().with_winit_window(|w| {
+                        if let Some(mon) = w.current_monitor()
+                            && let Some(mhz) = mon.refresh_rate_millihertz()
+                        {
+                            ctrl_cb.borrow_mut().set_nominal_hz(f64::from(mhz) / 1000.0);
+                        }
+                    });
+
+                    let mut c = ctrl_cb.borrow_mut();
+                    let w = win.get_scene_px_w().max(1) as u32;
+                    let h = win.get_scene_px_h().max(1) as u32;
+                    let scale = f64::from(win.window().scale_factor()).max(1.0);
+                    let vp = Viewport { width: w, height: h, scale };
+
+                    if !c.needs_render(vp) {
+                        return;
+                    }
+                    let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true, system_dark_hint());
+                    match s.render_frame(&frame) {
+                        Ok(out) => {
+                            if let Ok(img) = slint::Image::try_from(out.texture) {
+                                win.set_stage_image(img);
+                            }
+                            if arrived {
+                                sync_ui(&win, &c);
+                            }
+                        }
+                        Err(err) => eprintln!("GPU render failed: {err}"),
+                    }
+                    if c.needs_animation() {
+                        win.window().request_redraw();
+                    }
+                }
+                RenderingState::RenderingTeardown => {
+                    stage = None;
+                }
+                _ => {}
+            }
+        })
+        .map_err(|e| anyhow::anyhow!("set_rendering_notifier failed: {e:?}"))?;
+    Ok(())
+}
+
+fn setup_cpu_timer(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>) -> Timer {
+    let timer = Timer::default();
+    let weak = ui.as_weak();
+    let ctrl_cb = Rc::clone(ctrl);
+    let cpu = RefCell::new(CpuStage::new(640, 480, 4));
+    let bufs: RefCell<[Option<SharedPixelBuffer<Rgba8Pixel>>; 2]> = RefCell::new([None, None]);
+    let slot = RefCell::new(0_usize);
+
+    timer.start(TimerMode::Repeated, Duration::from_millis(16), move || {
+        let Some(win) = weak.upgrade() else {
+            return;
+        };
+        let mut c = ctrl_cb.borrow_mut();
+        let w = win.get_scene_px_w().max(1) as u32;
+        let h = win.get_scene_px_h().max(1) as u32;
+        let scale = f64::from(win.window().scale_factor()).max(1.0);
+        let vp = Viewport { width: w, height: h, scale };
+
+        if !c.needs_render(vp) {
+            return;
+        }
+        let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-cpu", false, system_dark_hint());
+
+        let mut next_slot = slot.borrow_mut();
+        *next_slot ^= 1;
+        let idx = *next_slot;
+
+        let mut bufs_mut = bufs.borrow_mut();
+        let buf = bufs_mut[idx].get_or_insert_with(|| SharedPixelBuffer::new(w, h));
+        if buf.width() != w || buf.height() != h {
+            *buf = SharedPixelBuffer::new(w, h);
+        }
+        cpu.borrow_mut().render_into_rgba8(&frame, buf.make_mut_bytes());
+        win.set_stage_image(slint::Image::from_rgba8_premultiplied(buf.clone()));
+
+        if arrived {
+            sync_ui(&win, &c);
+        }
+    });
+    timer
+}
+
+fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active: bool) {
+    let request_draw = move |win: &MainWindow| {
+        if gpu_active {
+            win.window().request_redraw();
+        }
+    };
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_spin_or_stop(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            let now = Instant::now();
+            let changed = if ctrl.is_spinning() { ctrl.stop_spin(now) } else { ctrl.start_spin(None, now) };
+            if changed {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_undo(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.undo() {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_redo(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.redo() {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_toggle_debug_overlay(move || {
+            let Some(win) = weak.upgrade() else { return };
+            c.borrow_mut().toggle_debug_overlay();
+            request_draw(&win);
+        });
+    }
+
+    let origin = Instant::now();
+    for (phase, bind) in [
+        (PointerPhase::Down, MainWindow::on_stage_pointer_down as fn(&MainWindow, _)),
+        (PointerPhase::Move, MainWindow::on_stage_pointer_move as fn(&MainWindow, _)),
+        (PointerPhase::Up, MainWindow::on_stage_pointer_up as fn(&MainWindow, _)),
+        (PointerPhase::Cancel, MainWindow::on_stage_pointer_cancel as fn(&MainWindow, _)),
+    ] {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        bind(ui, move |px: f32, py: f32| {
+            handle_stage_pointer(&weak, &c, phase, px, py, origin, gpu_active);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_commit_list_title(move |val| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.set_title(val.into()) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_add_entries(move |val| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.add_entries_from_input(&val) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_toggle_entry_enabled(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if idx >= 0 && ctrl.toggle_entry_enabled(idx as usize) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_entry_text(move |idx, text| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if idx >= 0 && ctrl.set_entry_text(idx as usize, text.into()) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_step_entry_weight(move |idx, delta| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if idx >= 0 && ctrl.step_entry_weight(idx as usize, delta) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_move_entry_up(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if idx > 0 && ctrl.move_entry(idx as usize, (idx - 1) as usize) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_move_entry_down(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if idx >= 0 && ctrl.move_entry(idx as usize, (idx + 1) as usize) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_remove_entry(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if idx >= 0 && ctrl.remove_entry(idx as usize) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_show_all_entries(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.show_all_entries() {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_reset_all_counts(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.reset_all_counts() {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_shuffle_entries(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.shuffle_entries() {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_spin_duration(move |secs| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if secs > 0 && ctrl.set_spin_duration(secs as u32) {
+                sync_ui(&win, &ctrl);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_wheel_speed(move |lvl| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.set_wheel_speed(i64::from(lvl)) {
+                sync_ui(&win, &ctrl);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_wheel_idle_spin(move |enabled| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.set_wheel_idle_spin(enabled) {
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_sound_enabled(move |slot, enabled| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if slot >= 0 && ctrl.set_sound_enabled(slot as usize, enabled) {
+                sync_ui(&win, &ctrl);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_clear_history(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            ctrl.clear_history();
+            sync_ui(&win, &ctrl);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_result_action(move |kind| {
+            let Some(win) = weak.upgrade() else { return };
+            let action = match kind {
+                1 => ResultAction::HideChoice,
+                2 => ResultAction::HideAllInstances,
+                3 => ResultAction::AddCount,
+                _ => ResultAction::Done,
+            };
+            let mut ctrl = c.borrow_mut();
+            ctrl.apply_result_action(action);
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_switch_list(move |id_str| {
+            let Some(win) = weak.upgrade() else { return };
+            if let Ok(uuid) = id_str.as_str().parse() {
+                let mut ctrl = c.borrow_mut();
+                if let Err(err) = ctrl.switch_list(sorte_core::ListId(uuid), Instant::now()) {
+                    eprintln!("switch_list failed: {err}");
+                }
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_create_list(move |title| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if let Err(err) = ctrl.create_new_list(title.into(), Instant::now()) {
+                eprintln!("create_list failed: {err}");
+            }
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_duplicate_list(move || {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if let Err(err) = ctrl.duplicate_current_list(Instant::now()) {
+                eprintln!("duplicate_list failed: {err}");
+            }
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_delete_list(move |id_str| {
+            let Some(win) = weak.upgrade() else { return };
+            if let Ok(uuid) = id_str.as_str().parse() {
+                let mut ctrl = c.borrow_mut();
+                if let Err(err) = ctrl.delete_list(sorte_core::ListId(uuid), Instant::now()) {
+                    eprintln!("delete_list failed: {err}");
+                }
+                sync_ui(&win, &ctrl);
+                request_draw(&win);
+            }
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_pref_theme(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let theme = match idx {
+                1 => ThemeMode::Light,
+                2 => ThemeMode::Dark,
+                _ => ThemeMode::System,
+            };
+            let mut ctrl = c.borrow_mut();
+            ctrl.set_pref_theme(theme);
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_pref_lang(move |idx| {
+            let Some(win) = weak.upgrade() else { return };
+            let lang = match idx {
+                1 => Language::It,
+                2 => Language::En,
+                _ => Language::System,
+            };
+            let mut ctrl = c.borrow_mut();
+            ctrl.set_pref_language(lang);
+            sync_ui(&win, &ctrl);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_pref_volume(move |pct| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            ctrl.set_pref_volume((pct.clamp(0, 100) as f32) / 100.0);
+            sync_ui(&win, &ctrl);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_pref_reduce_motion(move |enabled| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            ctrl.set_pref_reduce_motion(enabled);
+            sync_ui(&win, &ctrl);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_set_pref_trim_ms(move |ms| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            ctrl.set_pref_trim_ms(ms);
+            sync_ui(&win, &ctrl);
+        });
+    }
+}
+
+fn handle_stage_pointer(
+    weak: &slint::Weak<MainWindow>,
+    ctrl: &Rc<RefCell<AppController>>,
+    phase: PointerPhase,
+    px: f32,
+    py: f32,
+    origin: Instant,
+    gpu_active: bool,
+) {
+    let Some(win) = weak.upgrade() else { return };
+    let w = win.get_scene_px_w().max(1) as u32;
+    let h = win.get_scene_px_h().max(1) as u32;
+    let scale = f64::from(win.window().scale_factor()).max(1.0);
+    let now = Instant::now();
+    let ev = PointerEvent {
+        phase,
+        position: Point::new(f64::from(px), f64::from(py)),
+        viewport: Viewport { width: w, height: h, scale },
+        t: now.saturating_duration_since(origin).as_secs_f64(),
+    };
+    let mut ctrl = ctrl.borrow_mut();
+    ctrl.handle_pointer(ev, now);
+    win.set_hover_label(SharedString::from(ctrl.hover_label().unwrap_or("")));
+    win.set_is_spinning(ctrl.is_spinning());
+    if gpu_active && (ctrl.needs_animation() || ctrl.is_scene_dirty()) {
+        win.window().request_redraw();
+    }
+}
+
+fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
+    let dark = ctrl.is_dark(system_dark_hint());
+    let en = ctrl.is_english(system_en_hint());
+    ui.set_is_dark(dark);
+    ui.set_lang_en(en);
+    ui.set_stage_bg(if dark {
+        slint::Color::from_rgb_u8(0x1E, 0x1F, 0x24)
+    } else {
+        slint::Color::from_rgb_u8(0xF3, 0xF5, 0xF8)
+    });
+
+    let doc = ctrl.doc();
+    ui.set_list_title(SharedString::from(doc.title.as_str()));
+    ui.set_can_spin(ctrl.can_spin());
+    ui.set_is_spinning(ctrl.is_spinning());
+    ui.set_can_undo(ctrl.can_undo());
+    ui.set_can_redo(ctrl.can_redo());
+    ui.set_status_banner(SharedString::from(ctrl.status_banner().unwrap_or("")));
+    ui.set_hover_label(SharedString::from(ctrl.hover_label().unwrap_or("")));
+
+    let visible = doc.visible_entries().count();
+    let total = doc.entries.len();
+    let summary =
+        if en { format!("{visible} active of {total} entries") } else { format!("{visible} attive su {total} voci") };
+    ui.set_entries_summary(SharedString::from(summary));
+
+    let entry_rows: Vec<EntryRow> = doc
+        .entries
+        .iter()
+        .map(|e| EntryRow {
+            id: SharedString::from(e.id.to_string()),
+            text: SharedString::from(e.text.as_str()),
+            weight: e.weight as i32,
+            enabled: e.enabled,
+            count: e.count as i32,
+        })
+        .collect();
+    ui.set_entries(ModelRc::new(VecModel::from(entry_rows)));
+
+    let history_rows: Vec<HistoryRow> = doc
+        .history
+        .iter()
+        .rev()
+        .map(|h| {
+            let action = match h.action {
+                ResultAction::Done => {
+                    if en {
+                        "Done"
+                    } else {
+                        "Fatto"
+                    }
+                }
+                ResultAction::HideChoice => {
+                    if en {
+                        "Hidden"
+                    } else {
+                        "Nascosta"
+                    }
+                }
+                ResultAction::HideAllInstances => {
+                    if en {
+                        "Hid matches"
+                    } else {
+                        "Nascoste uguali"
+                    }
+                }
+                ResultAction::AddCount => "+1",
+            };
+            HistoryRow {
+                text: SharedString::from(h.text.as_str()),
+                time_label: SharedString::from(h.at.format("%Y-%m-%d %H:%M").to_string()),
+                action_label: SharedString::from(action),
+                picker_label: SharedString::from(h.picker.as_str()),
+            }
+        })
+        .collect();
+    ui.set_history(ModelRc::new(VecModel::from(history_rows)));
+
+    ui.set_spin_duration_secs(doc.settings.spin_duration_secs as i32);
+    ui.set_wheel_speed(ctrl.wheel_speed() as i32);
+    ui.set_wheel_idle_spin(ctrl.wheel_idle_spin());
+    ui.set_sound_start(!matches!(doc.settings.sounds.start, sorte_core::SoundChoice::Off));
+    ui.set_sound_ticks(!matches!(doc.settings.sounds.ticks, sorte_core::SoundChoice::Off));
+    ui.set_sound_end(!matches!(doc.settings.sounds.end, sorte_core::SoundChoice::Off));
+
+    if let Some(res) = ctrl.pending_result() {
+        ui.set_result_winner(SharedString::from(res.winner_text.as_str()));
+        ui.set_result_open(true);
+    } else {
+        ui.set_result_open(false);
+    }
+
+    let list_rows: Vec<ListRow> = ctrl
+        .summaries()
+        .iter()
+        .map(|s| ListRow {
+            id: SharedString::from(s.id.to_string()),
+            title: SharedString::from(s.title.as_str()),
+            count_label: SharedString::from(format!("{}", s.entry_count)),
+            active: s.id == doc.id,
+        })
+        .collect();
+    ui.set_lists(ModelRc::new(VecModel::from(list_rows)));
+
+    let prefs = ctrl.app_settings();
+    ui.set_pref_theme(match prefs.theme {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    });
+    ui.set_pref_lang(match prefs.language {
+        Language::System => 0,
+        Language::It => 1,
+        Language::En => 2,
+    });
+    ui.set_pref_volume_pct((prefs.master_volume * 100.0).round() as i32);
+    ui.set_pref_reduce_motion(prefs.reduce_motion);
+    ui.set_pref_trim_ms(prefs.audio_trim_ms);
+}
+
+fn system_dark_hint() -> bool {
+    // Default to Sorte's sleek dark canvas unless explicitly requested in preferences.
+    true
+}
+
+fn system_en_hint() -> bool {
+    let lang = env::var("LC_ALL").or_else(|_| env::var("LANG")).unwrap_or_default();
+    !lang.starts_with("it")
+}

@@ -1,0 +1,920 @@
+import {
+    AboutSlint,
+    Button,
+    CheckBox,
+    HorizontalBox,
+    LineEdit,
+    ListView,
+    Slider,
+    Switch,
+    VerticalBox,
+} from "std-widgets.slint";
+
+export struct EntryRow {
+    id: string,
+    text: string,
+    weight: int,
+    enabled: bool,
+    count: int,
+}
+
+export struct HistoryRow {
+    text: string,
+    time-label: string,
+    action-label: string,
+    picker-label: string,
+}
+
+export struct ListRow {
+    id: string,
+    title: string,
+    count-label: string,
+    active: bool,
+}
+
+export component MainWindow inherits Window {
+    title: "Sorte";
+    min-width: 960px;
+    min-height: 640px;
+    preferred-width: 1280px;
+    preferred-height: 800px;
+
+    // Theme & localization flags
+    in property <bool> is-dark: true;
+    in property <bool> lang-en: false;
+
+    // Stage output & dimensions in physical pixels
+    in property <image> stage-image;
+    in property <color> stage-bg: #1e1f24;
+    out property <int> scene-px-w: max(1, round(stage-area.width / 1phx));
+    out property <int> scene-px-h: max(1, round(stage-area.height / 1phx));
+
+    // Top bar & draw state
+    in-out property <string> list-title: "Pranzo";
+    in property <bool> can-spin: true;
+    in property <bool> is-spinning: false;
+    in property <bool> can-undo: false;
+    in property <bool> can-redo: false;
+    in property <string> hover-label: "";
+    in property <string> status-banner: "";
+    in property <string> backend-badge: "vello";
+
+    // Side panel tabs (0 = Entries, 1 = Aspect, 2 = History)
+    in-out property <int> active-tab: 0;
+    in-out property <string> new-entry-text: "";
+    in property <string> entries-summary: "";
+    in property <[EntryRow]> entries: [];
+    in property <[HistoryRow]> history: [];
+
+    // Per-list & picker settings
+    in-out property <int> spin-duration-secs: 8;
+    in-out property <int> wheel-speed: 5;
+    in-out property <bool> wheel-idle-spin: false;
+    in-out property <bool> sound-start: true;
+    in-out property <bool> sound-ticks: true;
+    in-out property <bool> sound-end: true;
+
+    // Modals: Result, Lists, Settings
+    in-out property <bool> result-open: false;
+    in property <string> result-winner: "";
+    in-out property <bool> lists-open: false;
+    in property <[ListRow]> lists: [];
+    in-out property <string> new-list-title: "";
+    in-out property <bool> settings-open: false;
+
+    // Global preferences (0 = System, 1 = Light/It, 2 = Dark/En)
+    in-out property <int> pref-theme: 0;
+    in-out property <int> pref-lang: 0;
+    in-out property <int> pref-volume-pct: 85;
+    in-out property <bool> pref-reduce-motion: false;
+    in-out property <int> pref-trim-ms: 0;
+
+    // Palette derived from `is-dark`
+    property <color> bg-app: root.is-dark ? #14161b : #f3f5f8;
+    property <color> bg-panel: root.is-dark ? #1b1e25 : #ffffff;
+    property <color> bg-card: root.is-dark ? #232730 : #f0f2f6;
+    property <color> border-col: root.is-dark ? #303542 : #d5dbe5;
+    property <color> text-primary: root.is-dark ? #eef2f8 : #161920;
+    property <color> text-muted: root.is-dark ? #9ca6b8 : #5a6475;
+    property <color> accent: #2f76e0;
+
+    // Callbacks
+    callback spin-or-stop();
+    callback undo();
+    callback redo();
+    callback toggle-debug-overlay();
+    callback stage-pointer-down(float, float);
+    callback stage-pointer-move(float, float);
+    callback stage-pointer-up(float, float);
+    callback stage-pointer-cancel(float, float);
+
+    callback commit-list-title(string);
+    callback add-entries(string);
+    callback toggle-entry-enabled(int);
+    callback set-entry-text(int, string);
+    callback step-entry-weight(int, int);
+    callback move-entry-up(int);
+    callback move-entry-down(int);
+    callback remove-entry(int);
+    callback show-all-entries();
+    callback reset-all-counts();
+    callback shuffle-entries();
+
+    callback set-spin-duration(int);
+    callback set-wheel-speed(int);
+    callback set-wheel-idle-spin(bool);
+    callback set-sound-enabled(int, bool);
+    callback clear-history();
+
+    callback result-action(int); // 0=Done, 1=HideChoice, 2=HideAllInstances, 3=AddCount
+    callback switch-list(string);
+    callback create-list(string);
+    callback duplicate-list();
+    callback delete-list(string);
+
+    callback set-pref-theme(int);
+    callback set-pref-lang(int);
+    callback set-pref-volume(int);
+    callback set-pref-reduce-motion(bool);
+    callback set-pref-trim-ms(int);
+
+    background: root.bg-app;
+
+    FocusScope {
+        width: 100%;
+        height: 100%;
+        key-pressed(ev) => {
+            if (ev.text == Key.F12) {
+                root.toggle-debug-overlay();
+                return accept;
+            }
+            if (ev.text == Key.Escape) {
+                if (root.result-open) {
+                    root.result-action(0);
+                    return accept;
+                }
+                if (root.lists-open) {
+                    root.lists-open = false;
+                    return accept;
+                }
+                if (root.settings-open) {
+                    root.settings-open = false;
+                    return accept;
+                }
+            }
+            if ((ev.modifiers.control || ev.modifiers.meta) && (ev.text == "y" || ev.text == "Z" || (ev.modifiers.shift && ev.text == "z"))) {
+                root.redo();
+                return accept;
+            }
+            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == "z") {
+                root.undo();
+                return accept;
+            }
+            if (ev.text == Key.Space && !root.result-open && !root.lists-open && !root.settings-open) {
+                root.spin-or-stop();
+                return accept;
+            }
+            return reject;
+        }
+
+        VerticalLayout {
+            // Top bar
+            Rectangle {
+                height: 54px;
+                background: root.bg-panel;
+                border-width: 1px;
+                border-color: root.border-col;
+
+                HorizontalBox {
+                    padding-left: 14px;
+                    padding-right: 14px;
+                    spacing: 10px;
+                    alignment: space-between;
+
+                    HorizontalLayout {
+                        spacing: 10px;
+                        Button {
+                            text: (root.lang-en ? "Lists: " : "Liste: ") + root.list-title;
+                            clicked => { root.lists-open = true; }
+                        }
+                        Rectangle {
+                            background: root.bg-card;
+                            border-radius: 6px;
+                            HorizontalLayout {
+                                padding-left: 10px;
+                                padding-right: 10px;
+                                Text {
+                                    text: root.backend-badge;
+                                    color: root.text-muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                            }
+                        }
+                    }
+
+                    Button {
+                        primary: true;
+                        enabled: root.is-spinning || root.can-spin;
+                        text: root.is-spinning
+                            ? (root.lang-en ? "Stop (Space)" : "Ferma (Spazio)")
+                            : (root.lang-en ? "Spin (Space)" : "Gira (Spazio)");
+                        clicked => { root.spin-or-stop(); }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            text: root.lang-en ? "Undo" : "Annulla";
+                            enabled: root.can-undo && !root.is-spinning;
+                            clicked => { root.undo(); }
+                        }
+                        Button {
+                            text: root.lang-en ? "Redo" : "Ripeti";
+                            enabled: root.can-redo && !root.is-spinning;
+                            clicked => { root.redo(); }
+                        }
+                        Button {
+                            text: root.lang-en ? "Settings" : "Impostazioni";
+                            clicked => { root.settings-open = true; }
+                        }
+                    }
+                }
+            }
+
+            // Main workspace split: Stage + Side panel
+            HorizontalLayout {
+                vertical-stretch: 1;
+
+                // Stage area (CRITICAL Slint 1.19 #15033 invariant: bare Image without clip/radius/opacity)
+                stage-area := Rectangle {
+                    horizontal-stretch: 1;
+                    vertical-stretch: 1;
+                    background: root.stage-bg;
+
+                    Image {
+                        x: 0px;
+                        y: 0px;
+                        width: root.scene-px-w * 1phx;
+                        height: root.scene-px-h * 1phx;
+                        source: root.stage-image;
+                        image-fit: fill;
+                    }
+
+                    stage-touch := TouchArea {
+                        width: 100%;
+                        height: 100%;
+                        pointer-event(ev) => {
+                            if (ev.kind == PointerEventKind.down) {
+                                root.stage-pointer-down(self.mouse-x / 1phx, self.mouse-y / 1phx);
+                            } else if (ev.kind == PointerEventKind.up) {
+                                root.stage-pointer-up(self.mouse-x / 1phx, self.mouse-y / 1phx);
+                            } else if (ev.kind == PointerEventKind.cancel) {
+                                root.stage-pointer-cancel(self.mouse-x / 1phx, self.mouse-y / 1phx);
+                            }
+                        }
+                        moved => {
+                            root.stage-pointer-move(self.mouse-x / 1phx, self.mouse-y / 1phx);
+                        }
+                    }
+
+                    if root.hover-label != "": Rectangle {
+                        x: 16px;
+                        y: parent.height - 46px;
+                        height: 30px;
+                        width: hover-txt.preferred-width + 20px;
+                        border-radius: 6px;
+                        background: #101319cc;
+                        border-width: 1px;
+                        border-color: #ffffff30;
+                        hover-txt := Text {
+                            text: root.hover-label;
+                            color: #ffffff;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if !root.can-spin && !root.is-spinning: Rectangle {
+                        width: 300px;
+                        height: 44px;
+                        x: (parent.width - self.width) / 2;
+                        y: parent.height - 64px;
+                        border-radius: 8px;
+                        background: #14171ee0;
+                        border-width: 1px;
+                        border-color: #e6513c;
+                        Text {
+                            text: root.lang-en
+                                ? "At least 2 active entries required"
+                                : "Servono almeno 2 voci attive";
+                            color: #ffd5cf;
+                            font-size: 13px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+
+                    if root.status-banner != "": Rectangle {
+                        x: 16px;
+                        y: 16px;
+                        height: 32px;
+                        width: status-txt.preferred-width + 24px;
+                        border-radius: 6px;
+                        background: #2b2116e8;
+                        border-width: 1px;
+                        border-color: #f5a623;
+                        status-txt := Text {
+                            text: root.status-banner;
+                            color: #ffe2b3;
+                            font-size: 12px;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+                    }
+                }
+
+                // Right side panel (Entries / Aspect / History)
+                Rectangle {
+                    width: 370px;
+                    background: root.bg-panel;
+                    border-width: 1px;
+                    border-color: root.border-col;
+
+                    VerticalBox {
+                        padding: 12px;
+                        spacing: 10px;
+
+                        // Tab buttons
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Button {
+                                horizontal-stretch: 1;
+                                primary: root.active-tab == 0;
+                                text: root.lang-en ? "Entries" : "Voci";
+                                clicked => { root.active-tab = 0; }
+                            }
+                            Button {
+                                horizontal-stretch: 1;
+                                primary: root.active-tab == 1;
+                                text: root.lang-en ? "Look" : "Aspetto";
+                                clicked => { root.active-tab = 1; }
+                            }
+                            Button {
+                                horizontal-stretch: 1;
+                                primary: root.active-tab == 2;
+                                text: root.lang-en ? "Results" : "Storico";
+                                clicked => { root.active-tab = 2; }
+                            }
+                        }
+
+                        // Tab 0: Entries
+                        if root.active-tab == 0: VerticalLayout {
+                            spacing: 8px;
+                            vertical-stretch: 1;
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: root.lang-en ? "Title" : "Titolo";
+                                    color: root.text-muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                title-edit := LineEdit {
+                                    horizontal-stretch: 1;
+                                    text: root.list-title;
+                                    accepted(val) => { root.commit-list-title(val); }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                add-edit := LineEdit {
+                                    horizontal-stretch: 1;
+                                    text <=> root.new-entry-text;
+                                    placeholder-text: root.lang-en ? "Add entry or paste lines…" : "Aggiungi voce o incolla righe…";
+                                    accepted(val) => {
+                                        root.add-entries(val);
+                                        root.new-entry-text = "";
+                                    }
+                                }
+                                Button {
+                                    text: "+";
+                                    clicked => {
+                                        root.add-entries(root.new-entry-text);
+                                        root.new-entry-text = "";
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: root.entries-summary;
+                                color: root.text-muted;
+                                font-size: 12px;
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for row[idx] in root.entries: Rectangle {
+                                    height: 44px;
+                                    background: root.bg-card;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: root.border-col;
+
+                                    HorizontalLayout {
+                                        padding-left: 8px;
+                                        padding-right: 8px;
+                                        spacing: 4px;
+                                        alignment: stretch;
+
+                                        CheckBox {
+                                            checked: row.enabled;
+                                            toggled => { root.toggle-entry-enabled(idx); }
+                                        }
+                                        LineEdit {
+                                            horizontal-stretch: 1;
+                                            text: row.text;
+                                            font-size: 13px;
+                                            accepted(t) => { root.set-entry-text(idx, t); }
+                                        }
+                                        if row.count > 0: Text {
+                                            text: "×" + row.count;
+                                            color: root.accent;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                        }
+                                        Button {
+                                            text: "−";
+                                            width: 28px;
+                                            enabled: row.weight > 1;
+                                            clicked => { root.step-entry-weight(idx, -1); }
+                                        }
+                                        Text {
+                                            text: row.weight;
+                                            color: root.text-primary;
+                                            font-size: 12px;
+                                            width: 26px;
+                                            horizontal-alignment: center;
+                                            vertical-alignment: center;
+                                        }
+                                        Button {
+                                            text: "+";
+                                            width: 28px;
+                                            enabled: row.weight < 1000;
+                                            clicked => { root.step-entry-weight(idx, 1); }
+                                        }
+                                        Button {
+                                            text: "↑";
+                                            width: 26px;
+                                            enabled: idx > 0;
+                                            clicked => { root.move-entry-up(idx); }
+                                        }
+                                        Button {
+                                            text: "↓";
+                                            width: 26px;
+                                            enabled: idx + 1 < root.entries.length;
+                                            clicked => { root.move-entry-down(idx); }
+                                        }
+                                        Button {
+                                            text: "✕";
+                                            width: 28px;
+                                            clicked => { root.remove-entry(idx); }
+                                        }
+                                    }
+                                }
+                            }
+
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Button {
+                                    horizontal-stretch: 1;
+                                    text: root.lang-en ? "Show all" : "Mostra tutte";
+                                    clicked => { root.show-all-entries(); }
+                                }
+                                Button {
+                                    horizontal-stretch: 1;
+                                    text: root.lang-en ? "Reset counts" : "Azzera";
+                                    clicked => { root.reset-all-counts(); }
+                                }
+                                Button {
+                                    horizontal-stretch: 1;
+                                    text: root.lang-en ? "Shuffle" : "Mescola";
+                                    clicked => { root.shuffle-entries(); }
+                                }
+                            }
+                        }
+
+                        // Tab 1: Aspect / Look & Sounds
+                        if root.active-tab == 1: VerticalLayout {
+                            spacing: 14px;
+                            vertical-stretch: 1;
+                            alignment: start;
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: (root.lang-en ? "Duration: " : "Durata: ") + root.spin-duration-secs + " s";
+                                    color: root.text-primary;
+                                    font-size: 13px;
+                                }
+                                Slider {
+                                    minimum: 1;
+                                    maximum: 30;
+                                    value: root.spin-duration-secs;
+                                    changed(v) => { root.set-spin-duration(round(v)); }
+                                }
+                            }
+
+                            VerticalLayout {
+                                spacing: 4px;
+                                Text {
+                                    text: (root.lang-en ? "Speed level: " : "Velocità: ") + root.wheel-speed;
+                                    color: root.text-primary;
+                                    font-size: 13px;
+                                }
+                                Slider {
+                                    minimum: 1;
+                                    maximum: 10;
+                                    value: root.wheel-speed;
+                                    changed(v) => { root.set-wheel-speed(round(v)); }
+                                }
+                            }
+
+                            Switch {
+                                text: root.lang-en ? "Idle rotation" : "Rotazione a riposo";
+                                checked: root.wheel-idle-spin;
+                                toggled => { root.set-wheel-idle-spin(self.checked); }
+                            }
+
+                            Rectangle { height: 1px; background: root.border-col; }
+
+                            Text {
+                                text: root.lang-en ? "Sounds" : "Suoni";
+                                color: root.text-muted;
+                                font-size: 12px;
+                            }
+                            Switch {
+                                text: root.lang-en ? "Spin start sound" : "Suono avvio";
+                                checked: root.sound-start;
+                                toggled => { root.set-sound-enabled(0, self.checked); }
+                            }
+                            Switch {
+                                text: root.lang-en ? "Slice ticks" : "Click tacche";
+                                checked: root.sound-ticks;
+                                toggled => { root.set-sound-enabled(1, self.checked); }
+                            }
+                            Switch {
+                                text: root.lang-en ? "Arrival chime" : "Suono arrivo";
+                                checked: root.sound-end;
+                                toggled => { root.set-sound-enabled(2, self.checked); }
+                            }
+                        }
+
+                        // Tab 2: History
+                        if root.active-tab == 2: VerticalLayout {
+                            spacing: 8px;
+                            vertical-stretch: 1;
+
+                            HorizontalLayout {
+                                alignment: space-between;
+                                Text {
+                                    text: root.history.length + (root.lang-en ? " draws recorded" : " estrazioni");
+                                    color: root.text-muted;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Button {
+                                    text: root.lang-en ? "Clear" : "Svuota";
+                                    enabled: root.history.length > 0;
+                                    clicked => { root.clear-history(); }
+                                }
+                            }
+
+                            ListView {
+                                vertical-stretch: 1;
+                                for h in root.history: Rectangle {
+                                    height: 52px;
+                                    background: root.bg-card;
+                                    border-radius: 6px;
+                                    border-width: 1px;
+                                    border-color: root.border-col;
+                                    VerticalLayout {
+                                        padding: 8px;
+                                        spacing: 2px;
+                                        Text {
+                                            text: h.text;
+                                            color: root.text-primary;
+                                            font-size: 13px;
+                                            font-weight: 700;
+                                        }
+                                        Text {
+                                            text: h.time-label + " · " + h.action-label;
+                                            color: root.text-muted;
+                                            font-size: 11px;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Result modal overlay
+        if root.result-open: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #0a0c10b0;
+            TouchArea { }
+
+            Rectangle {
+                width: 440px;
+                height: 240px;
+                background: root.bg-panel;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: root.border-col;
+
+                VerticalBox {
+                    padding: 24px;
+                    spacing: 14px;
+                    alignment: space-between;
+
+                    Text {
+                        text: root.lang-en ? "Winner" : "Risultato";
+                        color: root.text-muted;
+                        font-size: 13px;
+                        horizontal-alignment: center;
+                    }
+                    Text {
+                        text: root.result-winner;
+                        color: root.text-primary;
+                        font-size: 28px;
+                        font-weight: 800;
+                        horizontal-alignment: center;
+                        wrap: word-wrap;
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            horizontal-stretch: 1;
+                            primary: true;
+                            text: root.lang-en ? "Done" : "Fatto";
+                            clicked => { root.result-action(0); }
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            text: root.lang-en ? "Hide choice" : "Nascondi";
+                            clicked => { root.result-action(1); }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button {
+                            horizontal-stretch: 1;
+                            text: root.lang-en ? "Hide matches" : "Nascondi uguali";
+                            clicked => { root.result-action(2); }
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            text: root.lang-en ? "+1 Count" : "+1 Conteggio";
+                            clicked => { root.result-action(3); }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Lists modal overlay
+        if root.lists-open: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #0a0c10b0;
+            TouchArea { clicked => { root.lists-open = false; } }
+
+            Rectangle {
+                width: 480px;
+                height: 460px;
+                background: root.bg-panel;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: root.border-col;
+
+                VerticalBox {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: root.lang-en ? "Saved lists" : "Liste salvate";
+                            color: root.text-primary;
+                            font-size: 18px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: root.lang-en ? "Close" : "Chiudi";
+                            clicked => { root.lists-open = false; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        LineEdit {
+                            horizontal-stretch: 1;
+                            text <=> root.new-list-title;
+                            placeholder-text: root.lang-en ? "New list name…" : "Nome nuova lista…";
+                            accepted(t) => {
+                                root.create-list(t);
+                                root.new-list-title = "";
+                            }
+                        }
+                        Button {
+                            primary: true;
+                            text: root.lang-en ? "New" : "Nuova";
+                            clicked => {
+                                root.create-list(root.new-list-title);
+                                root.new-list-title = "";
+                            }
+                        }
+                        Button {
+                            text: root.lang-en ? "Duplicate" : "Duplica";
+                            clicked => { root.duplicate-list(); }
+                        }
+                    }
+
+                    ListView {
+                        vertical-stretch: 1;
+                        for item in root.lists: Rectangle {
+                            height: 48px;
+                            background: root.bg-card;
+                            border-radius: 6px;
+                            border-width: 1px;
+                            border-color: item.active ? root.accent : root.border-col;
+
+                            HorizontalLayout {
+                                padding: 8px;
+                                spacing: 8px;
+                                Button {
+                                    horizontal-stretch: 1;
+                                    primary: item.active;
+                                    text: item.title + " (" + item.count-label + ")";
+                                    clicked => {
+                                        root.switch-list(item.id);
+                                        root.lists-open = false;
+                                    }
+                                }
+                                Button {
+                                    text: "✕";
+                                    width: 34px;
+                                    clicked => { root.delete-list(item.id); }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Settings modal overlay
+        if root.settings-open: Rectangle {
+            width: 100%;
+            height: 100%;
+            background: #0a0c10b0;
+            TouchArea { clicked => { root.settings-open = false; } }
+
+            Rectangle {
+                width: 460px;
+                height: 470px;
+                background: root.bg-panel;
+                border-radius: 14px;
+                border-width: 1px;
+                border-color: root.border-col;
+
+                VerticalBox {
+                    padding: 20px;
+                    spacing: 12px;
+
+                    HorizontalLayout {
+                        alignment: space-between;
+                        Text {
+                            text: root.lang-en ? "Preferences" : "Impostazioni";
+                            color: root.text-primary;
+                            font-size: 18px;
+                            font-weight: 700;
+                            vertical-alignment: center;
+                        }
+                        Button {
+                            text: root.lang-en ? "Close" : "Chiudi";
+                            clicked => { root.settings-open = false; }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.lang-en ? "Theme:" : "Tema:";
+                            color: root.text-muted;
+                            vertical-alignment: center;
+                            width: 72px;
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            primary: root.pref-theme == 0;
+                            text: root.lang-en ? "System" : "Sistema";
+                            clicked => { root.set-pref-theme(0); }
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            primary: root.pref-theme == 1;
+                            text: root.lang-en ? "Light" : "Chiaro";
+                            clicked => { root.set-pref-theme(1); }
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            primary: root.pref-theme == 2;
+                            text: root.lang-en ? "Dark" : "Scuro";
+                            clicked => { root.set-pref-theme(2); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text {
+                            text: root.lang-en ? "Language:" : "Lingua:";
+                            color: root.text-muted;
+                            vertical-alignment: center;
+                            width: 72px;
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            primary: root.pref-lang == 0;
+                            text: root.lang-en ? "System" : "Sistema";
+                            clicked => { root.set-pref-lang(0); }
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            primary: root.pref-lang == 1;
+                            text: "Italiano";
+                            clicked => { root.set-pref-lang(1); }
+                        }
+                        Button {
+                            horizontal-stretch: 1;
+                            primary: root.pref-lang == 2;
+                            text: "English";
+                            clicked => { root.set-pref-lang(2); }
+                        }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: (root.lang-en ? "Volume: " : "Volume: ") + root.pref-volume-pct + "%";
+                            color: root.text-primary;
+                            font-size: 13px;
+                        }
+                        Slider {
+                            minimum: 0;
+                            maximum: 100;
+                            value: root.pref-volume-pct;
+                            changed(v) => { root.set-pref-volume(round(v)); }
+                        }
+                    }
+
+                    Switch {
+                        text: root.lang-en ? "Reduce motion" : "Riduci animazioni";
+                        checked: root.pref-reduce-motion;
+                        toggled => { root.set-pref-reduce-motion(self.checked); }
+                    }
+
+                    VerticalLayout {
+                        spacing: 4px;
+                        Text {
+                            text: (root.lang-en ? "Audio trim: " : "Anticipo audio: ") + root.pref-trim-ms + " ms";
+                            color: root.text-primary;
+                            font-size: 13px;
+                        }
+                        Slider {
+                            minimum: -100;
+                            maximum: 100;
+                            value: root.pref-trim-ms;
+                            changed(v) => { root.set-pref-trim-ms(round(v)); }
+                        }
+                    }
+
+                    HorizontalLayout {
+                        alignment: center;
+                        AboutSlint {
+                            height: 44px;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

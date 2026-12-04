@@ -11,5 +11,28 @@ publish.workspace = true
 name = "sorte"
 path = "src/main.rs"
 
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+kurbo.workspace = true
+peniko.workspace = true
+rand.workspace = true
+serde_json.workspace = true
+slint.workspace = true
+sorte-anim.workspace = true
+sorte-audio.workspace = true
+sorte-core.workspace = true
+sorte-pickers.workspace = true
+sorte-stage.workspace = true
+sorte-store.workspace = true
+sorte-wheel.workspace = true
+wgpu.workspace = true
+
+[build-dependencies]
+slint-build.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
 [lints]
 workspace = true
