@@ -311,7 +311,9 @@ impl VelloStage {
         });
         let view_a = tex_a.create_view(&wgpu::TextureViewDescriptor::default());
         let view_a_srgb = tex_a.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("sorte-stage-tex-a-srgb"),
             format: Some(wgpu::TextureFormat::Rgba8UnormSrgb),
+            usage: Some(wgpu::TextureUsages::TEXTURE_BINDING),
             ..Default::default()
         });
 
