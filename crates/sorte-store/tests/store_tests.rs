@@ -1,0 +1,217 @@
+use std::fs;
+use std::time::{Duration, Instant};
+
+use chrono::{TimeZone, Utc};
+use serde_json::json;
+use sorte_core::{Entry, ListDoc, ListId};
+use sorte_store::{
+    AppPaths, AppSettings, AutosaveWorker, Language, Store, StoreError, ThemeMode, WindowSize, parse_and_migrate_list,
+    write_atomic,
+};
+use tempfile::TempDir;
+
+const GOLDEN_SCHEMA_1: &[u8] = include_bytes!("../../sorte-core/tests/fixtures/list-schema-1.json");
+
+fn temp_store() -> (TempDir, Store) {
+    let dir = TempDir::new().expect("tempdir");
+    let config = dir.path().join("config");
+    let data = dir.path().join("data");
+    let paths = AppPaths::with_dirs(config, data);
+    let store = Store::open(paths).expect("open store");
+    (dir, store)
+}
+
+#[test]
+fn golden_schema_1_fixture_parses_and_roundtrips() {
+    let doc = parse_and_migrate_list(GOLDEN_SCHEMA_1).expect("parse golden fixture");
+    assert_eq!(doc.title, "Pranzo del venerdì");
+    assert_eq!(doc.entries.len(), 3);
+    assert_eq!(doc.visible_entries().count(), 2);
+
+    let (_dir, store) = temp_store();
+    store.save_list(&doc).expect("save golden fixture");
+    let loaded = store.load_list(doc.id).expect("reload golden fixture");
+    assert_eq!(loaded, doc);
+}
+
+#[test]
+fn rejects_missing_legacy_and_future_schemas() {
+    assert!(matches!(parse_and_migrate_list(br#"{"title":"x"}"#), Err(StoreError::MissingSchema)));
+    assert!(matches!(
+        parse_and_migrate_list(br#"{"schema":0}"#),
+        Err(StoreError::UnsupportedLegacySchema { found: 0, supported: 1 })
+    ));
+    assert!(matches!(
+        parse_and_migrate_list(br#"{"schema":99}"#),
+        Err(StoreError::UnsupportedFutureSchema { found: 99, supported: 1 })
+    ));
+}
+
+#[test]
+fn data_dir_override_lives_in_config_dir_and_can_be_cleared() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_dir = dir.path().join("cfg");
+    let default_data = dir.path().join("default_data");
+    let custom_data = dir.path().join("custom_data");
+
+    let initial =
+        AppPaths::from_config_and_default_data(config_dir.clone(), default_data.clone()).expect("default resolution");
+    assert_eq!(initial.data_dir(), default_data);
+    assert!(!initial.data_dir_override_path().exists());
+
+    initial.set_custom_data_dir(Some(&custom_data)).expect("set custom dir");
+    assert!(initial.data_dir_override_path().exists());
+    assert!(!custom_data.join("data-dir.json").exists());
+
+    let resolved =
+        AppPaths::from_config_and_default_data(config_dir.clone(), default_data.clone()).expect("override resolution");
+    assert_eq!(resolved.data_dir(), custom_data);
+
+    resolved.set_custom_data_dir(None).expect("clear override");
+    let reset = AppPaths::from_config_and_default_data(config_dir, default_data.clone()).expect("reset resolution");
+    assert_eq!(reset.data_dir(), default_data);
+}
+
+#[test]
+fn atomic_write_overwrites_cleanly_without_leaving_temp_files() {
+    let dir = TempDir::new().expect("tempdir");
+    let target = dir.path().join("nested").join("settings.json");
+
+    write_atomic(&target, b"first payload").expect("first write");
+    assert_eq!(fs::read(&target).expect("read first"), b"first payload");
+
+    write_atomic(&target, b"second").expect("second write");
+    assert_eq!(fs::read(&target).expect("read second"), b"second");
+
+    let leftovers: Vec<_> = fs::read_dir(target.parent().unwrap())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[test]
+fn settings_defaults_clamping_and_persistence() {
+    let (_dir, store) = temp_store();
+    assert_eq!(store.load_settings().expect("missing settings uses default"), AppSettings::default());
+
+    let custom = AppSettings {
+        schema: 1,
+        theme: ThemeMode::Dark,
+        language: Language::It,
+        master_volume: 1.8,
+        reduce_motion: true,
+        active_list_id: Some(ListId::random()),
+        audio_trim_ms: -250,
+        window_size: Some(WindowSize { width: 1280, height: 800 }),
+    };
+    store.save_settings(&custom).expect("save settings");
+    let loaded = store.load_settings().expect("load settings");
+    assert_eq!(loaded.theme, ThemeMode::Dark);
+    assert_eq!(loaded.language, Language::It);
+    assert_eq!(loaded.master_volume, 1.0);
+    assert_eq!(loaded.audio_trim_ms, -100);
+    assert_eq!(loaded.window_size, Some(WindowSize { width: 1280, height: 800 }));
+    assert!(loaded.reduce_motion);
+    assert_eq!(loaded.active_list_id, custom.active_list_id);
+
+    // Partial JSON still decodes missing fields cleanly to defaults.
+    fs::write(store.paths().settings_path(), serde_json::to_vec(&json!({ "theme": "light" })).unwrap()).unwrap();
+    let partial = store.load_settings().expect("partial settings");
+    assert_eq!(partial.theme, ThemeMode::Light);
+    assert_eq!(partial.language, Language::System);
+    assert!((partial.master_volume - 0.85).abs() < 1e-6);
+}
+
+#[test]
+fn store_crud_scan_ordering_and_corrupt_file_isolation() {
+    let (_dir, store) = temp_store();
+
+    let mut older = ListDoc::new("Older list");
+    older.entries.push(Entry::new("A"));
+    older.updated_at = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+
+    let mut newer = ListDoc::new("Newer list");
+    newer.entries.push(Entry::new("B"));
+    newer.entries.push(Entry::new("C"));
+    newer.updated_at = Utc.with_ymd_and_hms(2026, 2, 1, 12, 0, 0).unwrap();
+
+    store.save_list(&older).expect("save older");
+    store.save_list(&newer).expect("save newer");
+
+    // Temp staging file is ignored; corrupt file is reported in `corrupt` without hiding valid lists.
+    fs::write(store.paths().lists_dir().join(".tmp-staged.json"), b"partial").unwrap();
+    fs::write(store.paths().lists_dir().join("broken.json"), b"{not valid json").unwrap();
+
+    let scan = store.scan_lists().expect("scan lists");
+    assert_eq!(scan.lists.len(), 2);
+    assert_eq!(scan.lists[0].id, newer.id);
+    assert_eq!(scan.lists[0].entry_count, 2);
+    assert_eq!(scan.lists[1].id, older.id);
+    assert_eq!(scan.corrupt.len(), 1);
+    assert!(scan.corrupt[0].0.ends_with("broken.json"));
+
+    assert!(store.delete_list(older.id).expect("delete existing"));
+    assert!(!store.delete_list(older.id).expect("delete already missing"));
+    let scan_after = store.scan_lists().expect("scan after delete");
+    assert_eq!(scan_after.lists.len(), 1);
+    assert_eq!(scan_after.lists[0].id, newer.id);
+}
+
+#[test]
+fn asset_store_deduplicates_by_sha256_and_rejects_bad_extensions() {
+    let (_dir, store) = temp_store();
+    let payload = b"fake-png-bytes";
+
+    let first = store.put_asset(payload, "PNG").expect("put asset");
+    assert_eq!(first.ext(), "png");
+    assert!(store.has_asset(&first));
+    assert_eq!(store.read_asset(&first).expect("read asset"), payload);
+
+    let second = store.put_asset(payload, "png").expect("dedup put");
+    assert_eq!(first, second);
+
+    assert!(matches!(store.put_asset(payload, "../png"), Err(StoreError::AssetRef(_))));
+}
+
+#[test]
+fn autosave_worker_coalesces_debounces_flushes_and_finishes_on_drop() {
+    let (_dir, store) = temp_store();
+    let mut doc = ListDoc::new("Draft");
+    doc.entries.push(Entry::new("One"));
+    let id = doc.id;
+
+    let worker = AutosaveWorker::with_debounce(store.clone(), Duration::from_millis(60));
+    worker.schedule_list(doc.clone());
+
+    doc.title = "Edited".to_owned();
+    doc.entries.push(Entry::new("Two"));
+    worker.schedule_list(doc.clone());
+
+    let prefs = AppSettings { reduce_motion: true, ..Default::default() };
+    worker.schedule_settings(prefs);
+
+    // Explicit synchronous flush guarantees persistence right away.
+    worker.flush().expect("explicit flush");
+    assert_eq!(store.load_list(id).expect("load flushed").title, "Edited");
+    assert!(store.load_settings().expect("load settings").reduce_motion);
+
+    // Debounced timer flush without explicit `flush()`.
+    doc.title = "Debounced".to_owned();
+    worker.schedule_list(doc.clone());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        if store.load_list(id).expect("load").title == "Debounced" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "debounce timer did not flush within 2s");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    // Pending edit scheduled right before drop is flushed cleanly on drop.
+    doc.title = "Final on drop".to_owned();
+    worker.schedule_list(doc);
+    drop(worker);
+    assert_eq!(store.load_list(id).expect("load after drop").title, "Final on drop");
+}

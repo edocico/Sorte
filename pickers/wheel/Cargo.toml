@@ -1,12 +1,22 @@
 [package]
 name = "sorte-wheel"
-description = "The wheel picker: layout and the spin choreography that lands on the outcome."
+description = "The wheel picker: slices, radial labels and spin choreography."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+kurbo.workspace = true
+peniko.workspace = true
+sorte-anim.workspace = true
+sorte-core.workspace = true
+sorte-pickers.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
