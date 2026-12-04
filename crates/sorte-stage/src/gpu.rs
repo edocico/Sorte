@@ -77,6 +77,11 @@ pub fn init_gpu(cfg: &GpuConfig) -> Result<GpuContext, StageError> {
     }))
     .map_err(|e| StageError::GpuInit(format!("request_device failed: {e}")))?;
 
+    // Prime wgpu-core's debug `SNATCH_LOCK_TRACE` thread-local before callers register
+    // thread-local contexts (such as Slint's `GLOBAL_CONTEXT`) that own `device`, so LIFO
+    // TLS teardown drops `device` while `SNATCH_LOCK_TRACE` is still alive.
+    let _ = device.poll(wgpu::PollType::Poll);
+
     let active = device.features();
     Ok(GpuContext {
         instance,

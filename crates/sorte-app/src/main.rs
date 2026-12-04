@@ -170,6 +170,8 @@ fn run() -> anyhow::Result<()> {
     if let Err(err) = ctrl.borrow().flush_storage() {
         eprintln!("warning: final flush failed: {err}");
     }
+    ui.set_stage_image(slint::Image::default());
+    drop(ui);
     Ok(())
 }
 
@@ -190,61 +192,59 @@ fn setup_gpu_notifier(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>) -> any
     let mut stage: Option<VelloStage> = None;
 
     ui.window()
-        .set_rendering_notifier(move |state, api| {
-            let Some(win) = weak.upgrade() else {
-                return;
-            };
-            match state {
-                RenderingState::RenderingSetup => {
-                    if let GraphicsAPI::WGPU30 { device, queue, .. } = api {
-                        match VelloStage::new(device.clone(), queue.clone(), StageConfig::default()) {
-                            Ok(s) => stage = Some(s),
-                            Err(err) => eprintln!("VelloStage init failed: {err}"),
-                        }
+        .set_rendering_notifier(move |state, api| match state {
+            RenderingState::RenderingSetup => {
+                if let GraphicsAPI::WGPU30 { device, queue, .. } = api {
+                    match VelloStage::new(device.clone(), queue.clone(), StageConfig::default()) {
+                        Ok(s) => stage = Some(s),
+                        Err(err) => eprintln!("VelloStage init failed: {err}"),
                     }
                 }
-                RenderingState::BeforeRendering => {
-                    let Some(s) = stage.as_mut() else {
-                        return;
-                    };
-                    let _ = win.window().with_winit_window(|w| {
-                        if let Some(mon) = w.current_monitor()
-                            && let Some(mhz) = mon.refresh_rate_millihertz()
-                        {
-                            ctrl_cb.borrow_mut().set_nominal_hz(f64::from(mhz) / 1000.0);
-                        }
-                    });
-
-                    let mut c = ctrl_cb.borrow_mut();
-                    let w = win.get_scene_px_w().max(1) as u32;
-                    let h = win.get_scene_px_h().max(1) as u32;
-                    let scale = f64::from(win.window().scale_factor()).max(1.0);
-                    let vp = Viewport { width: w, height: h, scale };
-
-                    if !c.needs_render(vp) {
-                        return;
-                    }
-                    let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true, system_dark_hint());
-                    match s.render_frame(&frame) {
-                        Ok(out) => {
-                            if let Ok(img) = slint::Image::try_from(out.texture) {
-                                win.set_stage_image(img);
-                            }
-                            if arrived {
-                                sync_ui(&win, &c);
-                            }
-                        }
-                        Err(err) => eprintln!("GPU render failed: {err}"),
-                    }
-                    if c.needs_animation() {
-                        win.window().request_redraw();
-                    }
-                }
-                RenderingState::RenderingTeardown => {
-                    stage = None;
-                }
-                _ => {}
             }
+            RenderingState::BeforeRendering => {
+                let (Some(win), Some(s)) = (weak.upgrade(), stage.as_mut()) else {
+                    return;
+                };
+                let _ = win.window().with_winit_window(|w| {
+                    if let Some(mon) = w.current_monitor()
+                        && let Some(mhz) = mon.refresh_rate_millihertz()
+                    {
+                        ctrl_cb.borrow_mut().set_nominal_hz(f64::from(mhz) / 1000.0);
+                    }
+                });
+
+                let mut c = ctrl_cb.borrow_mut();
+                let w = win.get_scene_px_w().max(1) as u32;
+                let h = win.get_scene_px_h().max(1) as u32;
+                let scale = f64::from(win.window().scale_factor()).max(1.0);
+                let vp = Viewport { width: w, height: h, scale };
+
+                if !c.needs_render(vp) {
+                    return;
+                }
+                let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true, system_dark_hint());
+                match s.render_frame(&frame) {
+                    Ok(out) => {
+                        if let Ok(img) = slint::Image::try_from(out.texture) {
+                            win.set_stage_image(img);
+                        }
+                        if arrived {
+                            sync_ui(&win, &c);
+                        }
+                    }
+                    Err(err) => eprintln!("GPU render failed: {err}"),
+                }
+                if c.needs_animation() {
+                    win.window().request_redraw();
+                }
+            }
+            RenderingState::RenderingTeardown => {
+                stage = None;
+                if let Some(win) = weak.upgrade() {
+                    win.set_stage_image(slint::Image::default());
+                }
+            }
+            _ => {}
         })
         .map_err(|e| anyhow::anyhow!("set_rendering_notifier failed: {e:?}"))?;
     Ok(())

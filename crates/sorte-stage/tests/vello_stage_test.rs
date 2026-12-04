@@ -79,3 +79,35 @@ fn vello_stage_renders_sharp_blurred_and_resized_frames_without_validation_error
 
     gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None }).expect("device poll");
 }
+
+#[test]
+fn gpu_context_dropped_from_later_thread_local_does_not_panic_on_exit() {
+    use std::cell::RefCell;
+
+    std::thread::spawn(|| {
+        let gpu = match init_gpu(&GpuConfig { allow_cpu_adapter: true }) {
+            Ok(ctx) => ctx,
+            Err(err) => {
+                eprintln!("skipping TLS teardown test (no wgpu adapter in environment: {err})");
+                return;
+            }
+        };
+
+        let mut stage =
+            VelloStage::new(gpu.device.clone(), gpu.queue.clone(), StageConfig::default()).expect("VelloStage::new");
+        let frame = Frame::new(128, 128, 1.0, Color::from_rgba8(0x1E, 0x1F, 0x24, 0xFF), 1.0 / 60.0);
+        let _out = stage.render_frame(&frame).expect("render_frame");
+
+        // Reproduces Slint `GLOBAL_CONTEXT`: a thread-local initialized *after* `init_gpu`
+        // that holds the `wgpu::Device` / `GpuContext` / `VelloStage` until thread exit.
+        thread_local! {
+            static LATER_CONTEXT: RefCell<Option<(sorte_stage::GpuContext, VelloStage)>> =
+                const { RefCell::new(None) };
+        }
+        LATER_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = Some((gpu, stage));
+        });
+    })
+    .join()
+    .expect("spawned thread exited without TLS drop panic");
+}
