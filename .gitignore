@@ -3,3 +3,6 @@ target/
 
 # Font files for the spike, copied locally (OFL-1.1); see spike/README.md
 spike/fonts/
+
+# Local M0 spike benchmark CSVs and diagnostic screenshots
+spike/results/
