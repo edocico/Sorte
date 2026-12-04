@@ -58,7 +58,13 @@ const SCRIPTS: &[&str] = &[
 ];
 
 fn fonts_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../spike/fonts")
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let bundled = manifest.join("../../assets/fonts");
+    if bundled.is_dir() {
+        bundled
+    } else {
+        manifest.join("../../spike/fonts")
+    }
 }
 
 /// The font files of the spike's folder, or `None` when it is absent or empty.

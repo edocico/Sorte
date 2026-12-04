@@ -26,7 +26,7 @@ Phases run M0 → M4; each closes only when its gate passes, measured with the d
 
 ## Commands
 
-One Cargo workspace: `crates/sorte-*` and `pickers/*`, Rust stable, edition 2024 (Slint 1.18.1 needs Rust ≥ 1.92); `spike/` is excluded and builds on its own. CI (`.github/workflows/ci.yml`) runs fmt, clippy with `-D warnings`, tests and a debug build on Linux, Windows and macOS for every push, and cargo-deny.
+One Cargo workspace: `crates/sorte-*` and `pickers/*`, Rust stable, edition 2024 (Slint 1.19.1 needs Rust ≥ 1.95); `spike/` is excluded and builds on its own. CI (`.github/workflows/ci.yml`) runs fmt, clippy with `-D warnings`, tests and a debug build on Linux, Windows and macOS for every push, and cargo-deny.
 
 ```bash
 cargo fmt --all --check
@@ -94,7 +94,7 @@ Persistence (§ Modello dati e salvataggio)
 
 Dependencies, privacy, licensing
 - No network connections or telemetry; review new dependencies for this. No update check either (an optional updater is only to be evaluated after 1.0). One executable, no external runtime; scene fonts embedded: Noto Sans, Sans Mono, Color Emoji and the Arabic, Hebrew, Devanagari, Bengali and Thai fallbacks (SIL OFL 1.1, about 7 MB); CJK comes from the system fonts.
-- Upgrade Slint, Vello and wgpu as one unit: Slint's wgpu bridge (feature `unstable-wgpu-30`) may change in any minor release, and Vello 0.11 requires wgpu 30. Pin Slint with a tilde requirement (now `~1.18`; a bare `1.18` accepts 1.19), and update every version this file names when you bump. Upgrade Vello, which is alpha, only when the reference-image suite passes.
+- Upgrade Slint, Vello and wgpu as one unit: Slint's wgpu bridge (feature `unstable-wgpu-30`) may change in any minor release, and Vello 0.12 requires wgpu 30. Pin Slint with a tilde requirement (now `~1.19`; a bare `1.19` accepts `1.20`), and update every version this file names when you bump. Upgrade Vello, which is alpha, only when the reference-image suite passes.
 - Vello needs compute shaders: at startup, fall back to vello_cpu behind `Frame` (one backend per renderer). Motion blur is our own wgpu pass, requested through `Frame` with the centre, the radius of the moving content and the angular velocity; it is skipped on vello_cpu.
 - Licence: every crate declares `license = "GPL-3.0-only"`, and cargo-deny allows only GPLv3-compatible licences (it takes Slint under `GPL-3.0-only`). AboutSlint stays in the About window as a courtesy; GPLv3 doesn't require it. Reuse none of PickerWheel's name, logo, texts or graphics.
 
@@ -112,17 +112,17 @@ UI (§ Esperienza utente)
 
 ## Verified API notes
 
-Checked on 2026-11-05 against the sources of slint 1.18.1, vello 0.11.0, vello_cpu 0.3.0, rand 0.10.3 and kira 0.12.6, then built and run in the M0 spike (with wgpu 30.0.1, parley 0.12.0, winit 0.30.13); signatures and evidence are in `docs/api-notes.md`.
-- Import the scene texture as `Rgba8Unorm`, straight alpha (what Vello writes): FemtoVG-wgpu shows `Rgba8UnormSrgb` too dark. Create the device with `wgpu::Limits::default().using_resolution(adapter.limits())`; check `device_type != Cpu` yourself (with `Manual`, `select()` never looks at your adapter); call `queue.submit([])` before `select()` or debug builds abort at exit.
+Checked on 2026-12-04 against the sources and `spike/Cargo.lock` of slint 1.19.1, vello 0.12.0, vello_cpu 0.4.0, wgpu 30.0.2, parley 0.13.0, winit 0.30.13, rand 0.10.3, kira 0.12.6 and cpal 0.18.2; signatures and evidence are in `docs/api-notes.md`.
+- Import the scene texture as `Rgba8Unorm`, straight alpha on Vello (or `Rgba8UnormSrgb` decode view + linear-light blend on motion blur); transition the reused texture to `TextureUses::RESOURCE` after writes (`#15033`) and retain replaced textures across swapchain latency (`3-4` frames) for Skia's raw `VkQueue`. Create the device with `wgpu::Limits::default().using_resolution(adapter.limits())`; check `device_type != Cpu` yourself (with `Manual`, `select()` never looks at your adapter); call `queue.submit([])` before `select()` or debug builds abort at exit.
 - Vello re-expands colour emoji on the CPU at every `draw_glyphs`: encode static content once into a retained `Scene` and `append` it with a transform each frame. `Renderer::new` returns `Ok` even when its pipelines failed: check the `COMPUTE_SHADERS` downlevel flag and `Limits::default().check_limits(..)` first.
 - Parley: never put a generic font family in a label stack on Linux (fontconfig's whole list outranks the script fallbacks); name the families and pin script fallbacks.
 - rand 0.10: `gen_range` is now `random_range` on `rand::RngExt` and is slightly biased on integers, so the draw uses `Uniform::new(0, w)?` with `.sample(&mut rng)` (or rand's `unbiased` feature). The OS generator is `rand::rngs::SysRng` (formerly `OsRng`) and is fallible: wrap it in `rand::rand_core::UnwrapErr` (which panics if the OS source fails) or handle its errors. Seeded tests use a named portable PRNG (`ChaCha8Rng` with the `chacha` feature, or `Xoshiro256PlusPlus`); `StdRng` and `SmallRng` may change between releases.
-- Slint renders with wgpu only when selected with `BackendSelector::new().require_wgpu_30(config).select()`, and only with the `renderer-femtovg-wgpu` feature. The default `WGPUSettings` requests `Limits::downlevel_webgl2_defaults()`, whose compute and storage limits are zero (Vello fails on it, confirmed in M0), which is why `sorte-stage` creates the device with the limits Vello needs and `sorte-app` passes it with `WGPUConfiguration::Manual`.
-- `select()` fails at startup when no GPU-backed adapter is found: Slint skips GL by default, so a GL-only GPU counts as none, like a VM with only a CPU adapter; `SLINT_WGPU_CPU` lifts the CPU-adapter check. The no-GPU fallback must catch that error, not only a device without compute, and CI that opens the Slint window on a software adapter may need the variable.
-- Don't enable Slint's `renderer-vello` feature: it pulls Vello 0.10 on wgpu 29.
-- The shared scene texture must be `Rgba8Unorm` with `STORAGE_BINDING`, `TEXTURE_BINDING` and `RENDER_ATTACHMENT`: Vello writes it as a storage texture, `Image::try_from` needs the other two.
+- Slint renders with wgpu only when selected with `BackendSelector::new().require_wgpu_30(config).select()`, and `unstable-wgpu-30` requires explicitly enabling `renderer-skia` or `renderer-femtovg-wgpu` (and `skia-software` for CPU fallback). The default `WGPUSettings` requests `Limits::downlevel_webgl2_defaults()`, whose compute and storage limits are zero (Vello fails on it, confirmed in M0), which is why `sorte-stage` creates the device with the limits Vello needs and `sorte-app` passes it with `WGPUConfiguration::Manual`.
+- `select()` fails at startup when no GPU-backed adapter is found: Slint skips GL by default, so a GL-only GPU counts as none, like a VM with only a CPU adapter; `SLINT_WGPU_CPU` lifts the CPU-adapter check. The no-GPU fallback must catch that error, not only a device without compute, and CI that opens the Slint window on a software adapter needs `SLINT_WGPU_CPU=1`.
+- Don't enable Slint's `renderer-vello` feature: in 1.19.1 it pulls Vello 0.11 on wgpu 30 alongside Vello 0.12.
+- The shared scene texture must be `Rgba8Unorm` with `STORAGE_BINDING`, `TEXTURE_BINDING` and `RENDER_ATTACHMENT` (plus `COPY_SRC | COPY_DST` on Skia/export paths): Vello writes it as a storage texture, `Image::try_from` needs the other two.
 - `vello_cpu` has its own API (`RenderContext`, `Pixmap`) and can't render a `vello::Scene`; vello's `RendererOptions::use_cpu` still needs a wgpu device, so it is no fallback. A `vello::Scene` can be built without a GPU, and without compiling wgpu if vello is added with `default-features = false`.
-- Kira clocks are created stopped: `add_clock`, then `ClockHandle::start()`; schedule sounds with `StartTime::ClockTime`.
+- Kira clocks are created stopped: `add_clock`, then `ClockHandle::start()`; schedule sounds with `StartTime::ClockTime` (and `fade_in_tween` with `StartTime::ClockTime`).
 
 ## Still open
 
