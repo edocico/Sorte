@@ -5007,6 +5007,7 @@ dependencies = [
  "kurbo",
  "peniko",
  "rand",
+ "rspolib",
  "serde_json",
  "slint",
  "slint-build",

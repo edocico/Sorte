@@ -22,6 +22,20 @@ msgstr "Annulla"
 msgid "Redo"
 msgstr "Ripeti"
 
+# Cut, Copy, Paste and Select All come from the context menu of Slint's LineEdit and
+# TextEdit, which look them up here with no context.
+msgid "Cut"
+msgstr "Taglia"
+
+msgid "Copy"
+msgstr "Copia"
+
+msgid "Paste"
+msgstr "Incolla"
+
+msgid "Select All"
+msgstr "Seleziona tutto"
+
 msgid "Menu"
 msgstr "Menu"
 
