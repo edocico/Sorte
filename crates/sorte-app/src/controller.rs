@@ -19,6 +19,7 @@ use sorte_pickers::{
 use sorte_stage::{DebugStats, draw_debug_overlay};
 use sorte_store::{AppSettings, AutosaveWorker, Language, ListSummary, Store, StoreError, ThemeMode, WindowSize};
 
+use crate::locale::{UiLanguage, resolve_language};
 use crate::registry::PickerRegistry;
 
 const STARTER_ITEMS: [&str; 6] = ["Pizza", "Sushi", "Pasta", "Hamburger", "Insalata", "Ramen"];
@@ -83,6 +84,8 @@ pub struct AppController {
     store: Store,
     autosave: AutosaveWorker,
     app_settings: AppSettings,
+    /// The OS's language, which the "System" language preference follows.
+    os_language: UiLanguage,
     summaries: Vec<ListSummary>,
     doc: ListDoc,
     undo_stack: Vec<Edit>,
@@ -152,6 +155,7 @@ impl AppController {
             store,
             autosave,
             app_settings,
+            os_language: UiLanguage::En,
             summaries,
             doc,
             undo_stack: Vec::new(),
@@ -238,8 +242,9 @@ impl AppController {
     }
 
     /// Returns registered pickers and their eligibility for the current list's active entries.
-    pub fn picker_options(&self, en: bool) -> Vec<PickerOptionView> {
-        let lang = ui_lang(en);
+    pub fn picker_options(&self) -> Vec<PickerOptionView> {
+        let ui_language = self.ui_language();
+        let lang = ui_language.picker_language();
         let count = self.doc.visible_entries().count();
         self.registry
             .all()
@@ -248,7 +253,7 @@ impl AppController {
                 let meta = entry.meta();
                 let (enabled, reason) = match meta.accepts(count) {
                     Ok(()) => (true, String::new()),
-                    Err(_) => (false, format_entry_range_reason(meta.entries.clone(), en)),
+                    Err(_) => (false, format_entry_range_reason(meta.entries.clone(), ui_language == UiLanguage::En)),
                 };
                 PickerOptionView {
                     id: meta.id.to_owned(),
@@ -262,8 +267,8 @@ impl AppController {
     }
 
     /// Generates UI field descriptors from the active picker's [`sorte_pickers::SettingsSchema`].
-    pub fn picker_schema_fields(&self, en: bool) -> Vec<PickerFieldView> {
-        let lang = ui_lang(en);
+    pub fn picker_schema_fields(&self) -> Vec<PickerFieldView> {
+        let lang = self.ui_language().picker_language();
         let schema = self.picker.settings_schema();
         let validated = schema.validate(&self.doc.picker_settings);
         schema
@@ -823,13 +828,16 @@ impl AppController {
         }
     }
 
-    /// Returns whether English UI labels should be displayed given language preference and OS hint.
-    pub fn is_english(&self, system_en: bool) -> bool {
-        match self.app_settings.language {
-            Language::System => system_en,
-            Language::It => false,
-            Language::En => true,
-        }
+    /// Sets the OS's language, which the "System" language preference follows. It is English
+    /// until this is called.
+    pub fn set_os_language(&mut self, lang: UiLanguage) {
+        self.os_language = lang;
+    }
+
+    /// Returns the language the interface is shown in: the language preference, or with
+    /// "System" the OS's language.
+    pub fn ui_language(&self) -> UiLanguage {
+        resolve_language(self.app_settings.language, self.os_language)
     }
 
     /// Advances the clock and renders the next [`Frame`] for `viewport`.
@@ -997,10 +1005,6 @@ impl AppController {
     }
 }
 
-fn ui_lang(en: bool) -> sorte_pickers::Language {
-    if en { sorte_pickers::Language::English } else { sorte_pickers::Language::Italian }
-}
-
 fn format_entry_range_reason(range: std::ops::RangeInclusive<usize>, en: bool) -> String {
     if en {
         format!("Needs {}–{} entries", range.start(), range.end())
@@ -1028,6 +1032,8 @@ impl std::fmt::Debug for AppController {
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
+
+    use sorte_pickers::LocalizedStr;
 
     use super::*;
     use crate::test_support::test_controller;
@@ -1119,13 +1125,13 @@ mod tests {
     fn schema_driven_picker_settings_and_registry_selection_undo_cleanly() {
         let (_dir, mut ctrl, now) = test_controller();
 
-        let opts = ctrl.picker_options(true);
+        let opts = ctrl.picker_options();
         assert_eq!(opts.len(), 1);
         assert_eq!(opts[0].id, "wheel");
         assert!(opts[0].active);
         assert!(opts[0].enabled);
 
-        let fields = ctrl.picker_schema_fields(false);
+        let fields = ctrl.picker_schema_fields();
         assert_eq!(fields.len(), 2);
         assert_eq!(fields[0].key, "speed");
         assert_eq!(fields[0].kind, PickerFieldKind::Int { value: 5, min: 1, max: 10 });
@@ -1138,7 +1144,7 @@ mod tests {
         let _ = ctrl.step_frame(now, vp, "vello-cpu", false, true);
         assert!(ctrl.needs_animation());
 
-        let fields_after = ctrl.picker_schema_fields(true);
+        let fields_after = ctrl.picker_schema_fields();
         assert_eq!(fields_after[0].kind, PickerFieldKind::Int { value: 9, min: 1, max: 10 });
         assert_eq!(fields_after[1].kind, PickerFieldKind::Bool(true));
 
@@ -1146,10 +1152,69 @@ mod tests {
         let _ = ctrl.step_frame(now, vp, "vello-cpu", false, true);
         assert!(!ctrl.needs_animation());
         assert!(ctrl.undo());
-        assert_eq!(ctrl.picker_schema_fields(true)[0].kind, PickerFieldKind::Int { value: 5, min: 1, max: 10 });
+        assert_eq!(ctrl.picker_schema_fields()[0].kind, PickerFieldKind::Int { value: 5, min: 1, max: 10 });
 
         assert!(!ctrl.select_picker_by_index(0, now)); // already active
         assert!(!ctrl.select_picker_by_index(4, now)); // no picker #5
+    }
+
+    #[test]
+    fn system_language_follows_the_os_language() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        assert_eq!(ctrl.app_settings().language, Language::System);
+        assert_eq!(ctrl.ui_language(), UiLanguage::En, "English until the OS language is set");
+
+        ctrl.set_os_language(UiLanguage::It);
+        assert_eq!(ctrl.ui_language(), UiLanguage::It);
+        assert_eq!(ctrl.picker_options()[0].name, "Ruota");
+
+        ctrl.set_pref_language(Language::En);
+        assert_eq!(ctrl.ui_language(), UiLanguage::En);
+        assert_eq!(ctrl.picker_options()[0].name, "Wheel");
+
+        ctrl.set_pref_language(Language::System);
+        assert_eq!(ctrl.ui_language(), UiLanguage::It);
+        assert_eq!(ctrl.picker_options()[0].name, "Ruota");
+    }
+
+    /// Picker names and setting labels travel with the picker crates, outside the .po check.
+    /// In every language, each registered picker's name and each field of the active picker
+    /// shows that language's text, and none is blank.
+    #[test]
+    fn every_ui_language_names_pickers_and_fields_in_that_language() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        for lang in [UiLanguage::En, UiLanguage::It] {
+            ctrl.set_os_language(lang);
+            // Picked by hand rather than through picker_language(), which this test checks.
+            let text_in = |text: LocalizedStr| match lang {
+                UiLanguage::En => text.en,
+                UiLanguage::It => text.it,
+            };
+
+            let options = ctrl.picker_options();
+            assert_eq!(options.len(), ctrl.registry.all().len());
+            for (option, entry) in options.iter().zip(ctrl.registry.all()) {
+                assert!(!option.name.trim().is_empty(), "{lang:?}: picker {} has no name", option.id);
+                assert_eq!(option.name, text_in(entry.meta().name), "{lang:?}: picker {}", option.id);
+            }
+
+            let schema = ctrl.picker.settings_schema();
+            let fields = ctrl.picker_schema_fields();
+            assert_eq!(fields.len(), schema.fields().len());
+            for (field, setting) in fields.iter().zip(schema.fields()) {
+                assert!(!field.label.trim().is_empty(), "{lang:?}: field {} has no label", field.key);
+                assert_eq!(field.label, text_in(setting.label()), "{lang:?}: field {}", field.key);
+                if let (PickerFieldKind::Choice { options: shown, .. }, SettingField::Choice(declared)) =
+                    (&field.kind, setting)
+                {
+                    assert_eq!(shown.len(), declared.options.len());
+                    for ((key, label), choice) in shown.iter().zip(declared.options) {
+                        assert!(!label.trim().is_empty(), "{lang:?}: choice {key} has no label");
+                        assert_eq!(label, text_in(choice.label), "{lang:?}: choice {key}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

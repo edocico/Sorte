@@ -26,6 +26,7 @@ sorte-pickers.workspace = true
 sorte-stage.workspace = true
 sorte-store.workspace = true
 sorte-wheel.workspace = true
+sys-locale.workspace = true
 wgpu.workspace = true
 
 [build-dependencies]

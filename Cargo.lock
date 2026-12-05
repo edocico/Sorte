@@ -5018,6 +5018,7 @@ dependencies = [
  "sorte-stage",
  "sorte-store",
  "sorte-wheel",
+ "sys-locale",
  "tempfile",
  "wgpu",
 ]

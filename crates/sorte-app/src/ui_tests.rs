@@ -15,6 +15,7 @@ use slint::{ComponentHandle, LogicalSize, Model, SharedString};
 use tempfile::TempDir;
 
 use crate::controller::AppController;
+use crate::locale::UiLanguage;
 use crate::slint_ui::MainWindow;
 use crate::{sync_ui, test_support, wire_callbacks};
 
@@ -70,8 +71,8 @@ fn ensure_platform() {
 ///
 /// A bare `test_window()` keeps the language Slint picked from the first OS locale. A test
 /// that reads `@tr` text uses `wired_window()`, whose `sync_ui` selects the controller's
-/// language (`ui_language()`, English in tests, from Task 3 on), or calls
-/// `slint::select_bundled_translation` first.
+/// language (`ui_language()`, English in tests), or calls `slint::select_bundled_translation`
+/// first.
 fn test_window() -> MainWindow {
     ensure_platform();
     let ui = MainWindow::new().expect("create MainWindow");
@@ -152,4 +153,19 @@ fn a_headless_window_lists_the_starter_entries() {
     assert_eq!(h.ui.get_entries().row_count(), 6);
     assert_eq!(by_type(&h.ui, "CheckBox").len(), 6);
     assert_eq!(h.ui.get_list_title(), "Pranzo");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn the_window_text_follows_the_ui_language() {
+    let h = wired_window();
+    let shown = |label: &str| ElementHandle::find_by_accessible_label(&h.ui, label).count();
+    assert_eq!((shown("Undo"), shown("Annulla")), (1, 0), "tests start in English");
+
+    h.ctrl.borrow_mut().set_os_language(UiLanguage::It);
+    sync_ui(&h.ui, &h.ctrl.borrow());
+    assert_eq!((shown("Undo"), shown("Annulla")), (0, 1), "System follows the OS language");
+
+    h.ui.invoke_set_pref_lang(2); // English, as Preferences sets it
+    assert_eq!((shown("Undo"), shown("Annulla")), (1, 0), "the preference overrides the OS");
 }

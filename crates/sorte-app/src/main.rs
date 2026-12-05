@@ -4,6 +4,7 @@
 
 mod controller;
 mod fonts;
+mod locale;
 mod registry;
 #[cfg(test)]
 mod test_support;
@@ -35,6 +36,7 @@ use sorte_store::{Language, Store, ThemeMode};
 
 use crate::controller::{AppController, PickerFieldKind};
 use crate::fonts::bundled_assets;
+use crate::locale::UiLanguage;
 
 mod slint_ui {
     #![allow(missing_docs, missing_debug_implementations, clippy::all)]
@@ -173,6 +175,7 @@ fn run() -> anyhow::Result<()> {
     let assets = bundled_assets().context("load bundled fonts")?;
     let now = Instant::now();
     let mut ctrl = AppController::new(store, audio, assets, now).context("initialize controller")?;
+    ctrl.set_os_language(locale::os_language());
     if cli.overlay {
         ctrl.set_debug_overlay(true);
     }
@@ -923,8 +926,11 @@ fn handle_stage_pointer(
 
 fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
     let dark = ctrl.is_dark(system_dark_hint());
-    let en = ctrl.is_english(system_en_hint());
-    let _ = slint::select_bundled_translation(if en { "en" } else { "it" });
+    // Every sync selects the bundle, rather than trusting Slint's startup choice, which reads
+    // only the first OS locale. Selecting the language already shown changes nothing.
+    let lang = ctrl.ui_language();
+    let _ = slint::select_bundled_translation(lang.bundle_name());
+    let en = lang == UiLanguage::En;
     ui.invoke_apply_appearance(dark, ctrl.app_settings().reduce_motion);
     ui.set_stage_bg(if dark {
         slint::Color::from_rgb_u8(0x1E, 0x1F, 0x24)
@@ -1000,7 +1006,7 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
     ui.set_history(ModelRc::new(VecModel::from(history_rows)));
 
     let picker_rows: Vec<PickerOption> = ctrl
-        .picker_options(en)
+        .picker_options()
         .into_iter()
         .map(|p| PickerOption {
             id: SharedString::from(p.id),
@@ -1013,7 +1019,7 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
     ui.set_pickers(ModelRc::new(VecModel::from(picker_rows)));
 
     let field_rows: Vec<SchemaFieldRow> = ctrl
-        .picker_schema_fields(en)
+        .picker_schema_fields()
         .into_iter()
         .map(|f| match f.kind {
             PickerFieldKind::Bool(val) => SchemaFieldRow {
@@ -1131,9 +1137,4 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
 
 fn system_dark_hint() -> bool {
     true
-}
-
-fn system_en_hint() -> bool {
-    let lang = env::var("LC_ALL").or_else(|_| env::var("LANG")).unwrap_or_default();
-    !lang.starts_with("it")
 }

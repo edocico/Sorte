@@ -53,6 +53,9 @@ sha2 = "0.10.9"
 thiserror = "2.0.21"
 anyhow = "1"
 directories = "6.0.0"
+# The OS's preferred-language list for sorte-app's "System" language: environment variables
+# and OS APIs only, no network. Slint already depends on it.
+sys-locale = "0.3.2"
 pollster = "0.4"
 tempfile = "3"
 # The .po parser that slint-build bundles translations with, for sorte-app's translation
