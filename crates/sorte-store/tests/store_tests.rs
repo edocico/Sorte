@@ -2,17 +2,16 @@ use std::fs;
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::TryRecvError;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::json;
 use sorte_core::{AssetRefError, Entry, ListDoc, ListId, ValidationError};
 use sorte_store::{
-    AppPaths, AppSettings, AutosaveWorker, DataDirIssue, FailureKind, Language, SettingsIssue, Store, StoreError,
-    ThemeMode, WindowSize, parse_and_migrate_list, write_atomic,
+    AppPaths, AppSettings, AutosaveWorker, DataDirIssue, FailureKind, IoChannel, IoOp, IoReport, Language,
+    SettingsIssue, Store, StoreError, ThemeMode, WindowSize, parse_and_migrate_list, write_atomic,
 };
 use tempfile::TempDir;
 
@@ -30,6 +29,22 @@ fn temp_store() -> (TempDir, Store) {
 /// The wall-clock instant every test that stamps a file name uses.
 fn fixed_now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 5, 10, 15, 0).unwrap()
+}
+
+/// Puts a file where the store's `lists` folder was, so every list save fails, and returns the
+/// folder's path.
+fn block_lists_folder(store: &Store) -> PathBuf {
+    let lists = store.paths().lists_dir();
+    fs::remove_dir(&lists).expect("remove the lists folder");
+    fs::write(&lists, b"not a folder").expect("write a file in its place");
+    lists
+}
+
+/// Undoes [`block_lists_folder`]. The file goes first, since `create_dir_all` fails while it is
+/// there; the folder may then exist already, because a save in between recreates it.
+fn unblock_lists_folder(lists: &Path) {
+    fs::remove_file(lists).expect("remove the file in the folder's place");
+    fs::create_dir_all(lists).expect("recreate the lists folder");
 }
 
 /// Sets a folder's permission bits for one test and puts the old ones back when dropped, even
@@ -505,7 +520,8 @@ fn autosave_worker_coalesces_debounces_flushes_and_finishes_on_drop() {
     doc.entries.push(Entry::new("One"));
     let id = doc.id;
 
-    let worker = AutosaveWorker::with_debounce(store.clone(), Duration::from_millis(60));
+    let worker =
+        AutosaveWorker::with_debounce(store.clone(), Duration::from_millis(60), IoChannel::new(|| {}).reporter);
     worker.schedule_list(doc.clone());
 
     doc.title = "Edited".to_owned();
@@ -537,4 +553,184 @@ fn autosave_worker_coalesces_debounces_flushes_and_finishes_on_drop() {
     worker.schedule_list(doc);
     drop(worker);
     assert_eq!(store.load_list(id).expect("load after drop").title, "Final on drop");
+}
+
+#[test]
+fn autosave_reports_a_failed_save_once_and_saves_it_after_recovery() {
+    let (_dir, store) = temp_store();
+    let io = IoChannel::new(|| {});
+    // So long that only the explicit flushes below write.
+    let worker = AutosaveWorker::with_debounce(store.clone(), Duration::from_secs(60), io.reporter.clone());
+    let lists = block_lists_folder(&store);
+    let doc = ListDoc::new("Blocked");
+    let id = doc.id;
+    worker.schedule_list(doc);
+
+    assert!(worker.flush().is_err());
+    match io.reports.try_recv() {
+        Ok(IoReport::Failed { op, path, kind: FailureKind::Io(_) }) => {
+            assert_eq!(op, IoOp::SaveList(id));
+            assert_eq!(path, Some(lists.clone()));
+        }
+        other => panic!("expected a failed list save, got {other:?}"),
+    }
+    // The same failure again is not reported again.
+    assert!(worker.flush().is_err());
+    assert_eq!(io.reports.try_recv(), Err(TryRecvError::Empty));
+
+    unblock_lists_folder(&lists);
+    worker.flush().expect("flush once the folder is back");
+    assert_eq!(io.reports.try_recv(), Ok(IoReport::Recovered { op: IoOp::SaveList(id) }));
+    assert_eq!(store.load_list(id).expect("load the kept list").title, "Blocked");
+}
+
+#[test]
+fn autosave_retries_a_failed_save_without_new_edits() {
+    let (_dir, store) = temp_store();
+    let io = IoChannel::new(|| {});
+    // A failed save is retried every 10 debounce delays: here every 200 ms.
+    let worker = AutosaveWorker::with_debounce(store.clone(), Duration::from_millis(20), io.reporter.clone());
+    let lists = block_lists_folder(&store);
+    let doc = ListDoc::new("Retried");
+    let id = doc.id;
+    let scheduled_at = Instant::now();
+    worker.schedule_list(doc);
+
+    let failed = io.reports.recv_timeout(Duration::from_secs(2)).expect("the failed save is reported");
+    assert!(matches!(failed, IoReport::Failed { op: IoOp::SaveList(op), .. } if op == id), "got {failed:?}");
+    unblock_lists_folder(&lists);
+
+    // No flush and no new edit: only the timed retry can save the list now.
+    assert_eq!(io.reports.recv_timeout(Duration::from_secs(2)), Ok(IoReport::Recovered { op: IoOp::SaveList(id) }));
+    // The first save ran one debounce delay after the schedule, and the retry ten more after it.
+    let retried_after = scheduled_at.elapsed();
+    assert!(retried_after >= Duration::from_millis(220), "retried {retried_after:?} after the schedule");
+    assert_eq!(store.load_list(id).expect("load the retried list").title, "Retried");
+}
+
+#[cfg(unix)]
+#[test]
+fn autosave_reports_permission_denied_in_a_read_only_lists_folder() {
+    let (_dir, store) = temp_store();
+    let lists = store.paths().lists_dir();
+    let _read_only = PermissionsGuard::set_mode(&lists, 0o555);
+    if permissions_are_ignored(&lists) {
+        return;
+    }
+    let io = IoChannel::new(|| {});
+    let worker = AutosaveWorker::with_debounce(store.clone(), Duration::from_secs(60), io.reporter.clone());
+    let doc = ListDoc::new("Read-only");
+    let id = doc.id;
+    worker.schedule_list(doc);
+
+    assert!(worker.flush().is_err());
+    assert_eq!(
+        io.reports.try_recv(),
+        Ok(IoReport::Failed {
+            op: IoOp::SaveList(id),
+            path: Some(store.paths().list_path(id)),
+            kind: FailureKind::Io(ErrorKind::PermissionDenied),
+        })
+    );
+}
+
+#[test]
+fn autosave_drop_makes_no_second_attempt_after_a_failed_flush() {
+    let (_dir, store) = temp_store();
+    let worker = AutosaveWorker::with_debounce(store.clone(), Duration::from_secs(60), IoChannel::new(|| {}).reporter);
+    let lists = block_lists_folder(&store);
+    let doc = ListDoc::new("Unsaved");
+    let id = doc.id;
+    worker.schedule_list(doc);
+    assert!(worker.flush().is_err());
+
+    // The failed flush was the last attempt: quitting does not write the list it kept.
+    unblock_lists_folder(&lists);
+    drop(worker);
+    assert!(!store.paths().list_path(id).exists());
+}
+
+#[test]
+fn a_failed_settings_save_is_reported_kept_and_saved_after_recovery() {
+    let (_dir, store) = temp_store();
+    let io = IoChannel::new(|| {});
+    let worker = AutosaveWorker::with_debounce(store.clone(), Duration::from_secs(60), io.reporter.clone());
+    // A save that has never failed reports nothing.
+    worker.schedule_settings(AppSettings::default());
+    worker.flush().expect("save the settings");
+    assert_eq!(io.reports.try_recv(), Err(TryRecvError::Empty));
+
+    // A folder in the file's place makes the rename onto it fail.
+    let settings_path = store.paths().settings_path();
+    fs::remove_file(&settings_path).expect("remove the saved settings");
+    fs::create_dir(&settings_path).expect("create settings.json as a folder");
+    let saved = AppSettings { theme: ThemeMode::Dark, ..AppSettings::default() };
+    worker.schedule_settings(saved.clone());
+
+    assert!(worker.flush().is_err());
+    match io.reports.try_recv() {
+        Ok(IoReport::Failed { op: IoOp::SaveSettings, path, kind: FailureKind::Io(_) }) => {
+            assert_eq!(path, Some(settings_path.clone()));
+        }
+        other => panic!("expected a failed settings save, got {other:?}"),
+    }
+
+    fs::remove_dir(&settings_path).expect("remove the folder");
+    // Nothing new was scheduled: the flush writes the settings it kept.
+    worker.flush().expect("flush once the folder is gone");
+    assert_eq!(io.reports.try_recv(), Ok(IoReport::Recovered { op: IoOp::SaveSettings }));
+    assert_eq!(store.load_settings().expect("load the kept settings"), saved);
+}
+
+#[test]
+fn edits_made_while_saves_fail_replace_the_kept_versions() {
+    let (_dir, store) = temp_store();
+    // A failed save is retried every 200 ms.
+    let worker =
+        AutosaveWorker::with_debounce(store.clone(), Duration::from_millis(20), IoChannel::new(|| {}).reporter);
+    let lists = block_lists_folder(&store);
+    let settings_path = store.paths().settings_path();
+    fs::create_dir(&settings_path).expect("create settings.json as a folder");
+    let mut doc = ListDoc::new("Older");
+    worker.schedule_list(doc.clone());
+    worker.schedule_settings(AppSettings { theme: ThemeMode::Light, ..AppSettings::default() });
+    assert!(worker.flush().is_err());
+
+    // Newer edits arrive while both saves still fail.
+    doc.title = "Newer".to_owned();
+    worker.schedule_list(doc.clone());
+    let newer = AppSettings { theme: ThemeMode::Dark, ..AppSettings::default() };
+    worker.schedule_settings(newer.clone());
+    assert!(worker.flush().is_err());
+
+    // Nothing else is scheduled or flushed: the retry after the failed flush saves the newer
+    // versions. The settings are freed first, so they are saved by the time the list is.
+    fs::remove_dir(&settings_path).expect("remove the folder");
+    unblock_lists_folder(&lists);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !store.load_list(doc.id).is_ok_and(|saved| saved.title == "Newer") {
+        assert!(Instant::now() < deadline, "the retry did not save the newer list within 2 s");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(store.load_settings().expect("load the settings"), newer);
+}
+
+#[test]
+fn a_list_that_fails_validation_is_reported_and_dropped() {
+    let (_dir, store) = temp_store();
+    let io = IoChannel::new(|| {});
+    let worker = AutosaveWorker::with_debounce(store.clone(), Duration::from_secs(60), io.reporter.clone());
+    let mut doc = ListDoc::new("Invalid");
+    doc.settings.spin_duration_secs = 0;
+    let id = doc.id;
+    worker.schedule_list(doc);
+
+    assert!(matches!(worker.flush(), Err(StoreError::Validation(_))));
+    assert_eq!(
+        io.reports.try_recv(),
+        Ok(IoReport::Failed { op: IoOp::SaveList(id), path: None, kind: FailureKind::Damaged })
+    );
+    // A retry cannot fix it, so it is not kept: the next flush has nothing to write.
+    worker.flush().expect("nothing left to write");
+    assert!(!store.paths().list_path(id).exists());
 }

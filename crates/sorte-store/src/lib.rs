@@ -8,6 +8,7 @@ mod autosave;
 mod migrate;
 mod paths;
 mod recovery;
+mod report;
 mod settings;
 mod store;
 
@@ -20,6 +21,7 @@ pub use autosave::{AutosaveWorker, DEFAULT_DEBOUNCE};
 pub use migrate::parse_and_migrate_list;
 pub use paths::{AppPaths, DataDirIssue};
 pub use recovery::{SettingsIssue, StartupReport};
+pub use report::{IoChannel, IoOp, IoReport, IoReporter};
 pub use settings::{AppSettings, Language, ThemeMode, WindowSize};
 pub use store::{ListScan, ListSummary, Store};
 
