@@ -412,6 +412,17 @@ fn startup_survives_a_lists_path_that_is_not_a_folder() {
     assert_eq!(report.data_dir_issue, data_dir_issue);
 }
 
+#[test]
+fn the_report_carries_the_settings_issue() {
+    let (_dir, store) = temp_store();
+    fs::write(store.paths().settings_path(), b"{oops").expect("write damaged settings");
+
+    let report = store.load_at_startup(fixed_now(), None);
+    let kept = store.paths().data_dir().join("settings.json.corrupt-20261205T101500Z");
+    assert_eq!(report.settings, AppSettings::default());
+    assert_eq!(report.settings_issue, Some(SettingsIssue::Damaged { kept_as: Some(kept) }));
+}
+
 #[cfg(unix)]
 #[test]
 fn damaged_lists_that_cannot_be_moved_stay_put() {
