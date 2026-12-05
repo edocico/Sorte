@@ -1,4 +1,10 @@
 use std::fs;
+#[cfg(unix)]
+use std::io::ErrorKind;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{TimeZone, Utc};
@@ -19,6 +25,43 @@ fn temp_store() -> (TempDir, Store) {
     let paths = AppPaths::with_dirs(config, data);
     let store = Store::open(paths).expect("open store");
     (dir, store)
+}
+
+/// Sets a folder's permission bits for one test and puts the old ones back when dropped, even
+/// after a failed assertion, so `TempDir` can still delete the folder.
+#[cfg(unix)]
+struct PermissionsGuard {
+    path: PathBuf,
+    previous: fs::Permissions,
+}
+
+#[cfg(unix)]
+impl PermissionsGuard {
+    fn set_mode(path: &Path, mode: u32) -> Self {
+        let previous = fs::metadata(path).expect("read permissions").permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set permissions");
+        Self { path: path.to_path_buf(), previous }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PermissionsGuard {
+    fn drop(&mut self) {
+        // A panic here, while a failed test unwinds, would abort the whole test binary.
+        let _ = fs::set_permissions(&self.path, self.previous.clone());
+    }
+}
+
+/// Whether a file can be created in `dir` despite its permission bits, as root can: tests of
+/// a read-only folder return early then.
+#[cfg(unix)]
+fn permissions_are_ignored(dir: &Path) -> bool {
+    let probe = dir.join("probe");
+    let created = fs::write(&probe, b"").is_ok();
+    if created {
+        let _ = fs::remove_file(&probe);
+    }
+    created
 }
 
 #[test]
@@ -85,6 +128,33 @@ fn atomic_write_overwrites_cleanly_without_leaving_temp_files() {
 
     let leftovers: Vec<_> = fs::read_dir(target.parent().unwrap())
         .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn write_atomic_names_the_target_when_the_folder_is_read_only() {
+    let dir = TempDir::new().expect("tempdir");
+    let folder = dir.path().join("data");
+    fs::create_dir(&folder).expect("create folder");
+    let target = folder.join("settings.json");
+    let _read_only = PermissionsGuard::set_mode(&folder, 0o555);
+    if permissions_are_ignored(&folder) {
+        return;
+    }
+
+    match write_atomic(&target, b"x") {
+        Err(StoreError::Io { path, source }) => {
+            assert_eq!(path, target);
+            assert_eq!(source.kind(), ErrorKind::PermissionDenied);
+        }
+        other => panic!("expected StoreError::Io, got {other:?}"),
+    }
+    let leftovers: Vec<_> = fs::read_dir(&folder)
+        .expect("list folder")
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().starts_with(".tmp-"))
         .collect();
