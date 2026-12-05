@@ -1029,26 +1029,12 @@ impl std::fmt::Debug for AppController {
 mod tests {
     use std::time::Duration;
 
-    use tempfile::TempDir;
-
     use super::*;
-    use crate::fonts::bundled_assets;
-    use sorte_audio::AudioController;
-    use sorte_store::AppPaths;
-
-    fn test_ctrl() -> (TempDir, AppController, Instant) {
-        let dir = TempDir::new().expect("tempdir");
-        let paths = AppPaths::with_dirs(dir.path().join("cfg"), dir.path().join("data"));
-        let store = Store::open(paths).expect("open store");
-        let assets = bundled_assets().expect("bundled assets");
-        let now = Instant::now();
-        let ctrl = AppController::new(store, AudioController::silent(), assets, now).expect("init controller");
-        (dir, ctrl, now)
-    }
+    use crate::test_support::test_controller;
 
     #[test]
     fn first_launch_creates_starter_list_and_supports_paste_undo_redo() {
-        let (_dir, mut ctrl, _now) = test_ctrl();
+        let (_dir, mut ctrl, _now) = test_controller();
         assert_eq!(ctrl.doc().title, "Pranzo");
         assert_eq!(ctrl.doc().entries.len(), 6);
         assert!(ctrl.can_spin());
@@ -1069,7 +1055,7 @@ mod tests {
 
     #[test]
     fn spin_arrives_records_result_action_and_stop_preserves_outcome() {
-        let (_dir, mut ctrl, start) = test_ctrl();
+        let (_dir, mut ctrl, start) = test_controller();
         let vp = Viewport { width: 800, height: 600, scale: 1.0 };
         ctrl.set_nominal_hz(60.0);
         assert!(ctrl.set_spin_duration(2));
@@ -1114,7 +1100,7 @@ mod tests {
 
     #[test]
     fn list_switching_duplication_and_deletion_work_cleanly() {
-        let (_dir, mut ctrl, now) = test_ctrl();
+        let (_dir, mut ctrl, now) = test_controller();
         let first_id = ctrl.doc().id;
 
         ctrl.duplicate_current_list(now).expect("duplicate");
@@ -1131,7 +1117,7 @@ mod tests {
 
     #[test]
     fn schema_driven_picker_settings_and_registry_selection_undo_cleanly() {
-        let (_dir, mut ctrl, now) = test_ctrl();
+        let (_dir, mut ctrl, now) = test_controller();
 
         let opts = ctrl.picker_options(true);
         assert_eq!(opts.len(), 1);
@@ -1168,7 +1154,7 @@ mod tests {
 
     #[test]
     fn duplicate_and_move_entry_support_undo_and_redo() {
-        let (_dir, mut ctrl, _now) = test_ctrl();
+        let (_dir, mut ctrl, _now) = test_controller();
         assert_eq!(ctrl.doc().entries.len(), 6);
         let first_text = ctrl.doc().entries[0].text.clone();
         let first_id = ctrl.doc().entries[0].id;

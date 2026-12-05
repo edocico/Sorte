@@ -5,6 +5,10 @@
 mod controller;
 mod fonts;
 mod registry;
+#[cfg(test)]
+mod test_support;
+#[cfg(test)]
+mod ui_tests;
 
 use std::cell::RefCell;
 use std::env;

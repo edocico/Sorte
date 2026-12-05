@@ -90,6 +90,9 @@ export component MainWindow inherits Window {
     min-height: 640px;
     preferred-width: 1280px;
     preferred-height: 800px;
+    // Slint focuses this target during init: without it nothing has focus at startup and
+    // Space, Ctrl+Enter and F12 reach no handler.
+    forward-focus: shortcut-scope;
 
     // Metadata
     in property <string> app-version: "0.1.0";
@@ -197,9 +200,15 @@ export component MainWindow inherits Window {
     callback set-pref-reduce-motion(bool);
     callback set-pref-trim-ms(int);
 
+    // Hands the keyboard back to the window shortcuts. Focus doesn't come back by itself: when
+    // an `if` or `for` rebuild destroys the focused item, keys reach no handler until this runs.
+    function focus-shortcuts() {
+        shortcut-scope.focus();
+    }
+
     background: Tokens.bg-app;
 
-    FocusScope {
+    shortcut-scope := FocusScope {
         width: 100%;
         height: 100%;
         key-pressed(ev) => {
