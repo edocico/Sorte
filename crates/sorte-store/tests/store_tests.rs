@@ -1,18 +1,18 @@
 use std::fs;
-#[cfg(unix)]
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 #[cfg(unix)]
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, TimeZone, Utc};
 use serde_json::json;
-use sorte_core::{Entry, ListDoc, ListId};
+use sorte_core::{AssetRefError, Entry, ListDoc, ListId, ValidationError};
 use sorte_store::{
-    AppPaths, AppSettings, AutosaveWorker, DataDirIssue, Language, Store, StoreError, ThemeMode, WindowSize,
-    parse_and_migrate_list, write_atomic,
+    AppPaths, AppSettings, AutosaveWorker, DataDirIssue, FailureKind, Language, SettingsIssue, Store, StoreError,
+    ThemeMode, WindowSize, parse_and_migrate_list, write_atomic,
 };
 use tempfile::TempDir;
 
@@ -242,6 +242,7 @@ fn write_atomic_names_the_target_when_the_folder_is_read_only() {
 fn settings_defaults_clamping_and_persistence() {
     let (_dir, store) = temp_store();
     assert_eq!(store.load_settings().expect("missing settings uses default"), AppSettings::default());
+    assert_eq!(store.load_settings_or_reset(fixed_now()), (AppSettings::default(), None));
 
     let custom = AppSettings {
         schema: 1,
@@ -255,6 +256,7 @@ fn settings_defaults_clamping_and_persistence() {
     };
     store.save_settings(&custom).expect("save settings");
     let loaded = store.load_settings().expect("load settings");
+    assert_eq!(store.load_settings_or_reset(fixed_now()), (loaded.clone(), None));
     assert_eq!(loaded.theme, ThemeMode::Dark);
     assert_eq!(loaded.language, Language::It);
     assert_eq!(loaded.master_volume, 1.0);
@@ -269,6 +271,55 @@ fn settings_defaults_clamping_and_persistence() {
     assert_eq!(partial.theme, ThemeMode::Light);
     assert_eq!(partial.language, Language::System);
     assert!((partial.master_volume - 0.85).abs() < 1e-6);
+}
+
+#[test]
+fn damaged_settings_are_set_aside_and_replaced_by_defaults() {
+    let (_dir, store) = temp_store();
+    let settings = store.paths().settings_path();
+    fs::write(&settings, b"{oops").expect("write damaged settings");
+
+    let (loaded, issue) = store.load_settings_or_reset(fixed_now());
+    let kept = store.paths().data_dir().join("settings.json.corrupt-20261205T101500Z");
+    assert_eq!(loaded, AppSettings::default());
+    assert_eq!(issue, Some(SettingsIssue::Damaged { kept_as: Some(kept.clone()) }));
+    assert_eq!(fs::read(&kept).expect("read kept settings"), b"{oops");
+    assert!(!settings.exists());
+    assert!(issue.is_some_and(|issue| issue.allows_saving()));
+}
+
+#[test]
+fn unreadable_settings_are_left_in_place() {
+    let (_dir, store) = temp_store();
+    let settings = store.paths().settings_path();
+    fs::create_dir(&settings).expect("create settings.json as a folder");
+
+    let (loaded, issue) = store.load_settings_or_reset(fixed_now());
+    assert_eq!(loaded, AppSettings::default());
+    let issue = issue.expect("unreadable settings are reported");
+    assert!(matches!(issue, SettingsIssue::Unreadable { .. }), "got {issue:?}");
+    assert!(!issue.allows_saving());
+    assert!(settings.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn damaged_settings_that_cannot_be_moved_stay_put() {
+    let (_dir, store) = temp_store();
+    let data = store.paths().data_dir();
+    let settings = store.paths().settings_path();
+    fs::write(&settings, b"{oops").expect("write damaged settings");
+    let _read_only = PermissionsGuard::set_mode(data, 0o555);
+    if permissions_are_ignored(data) {
+        return;
+    }
+
+    let (loaded, issue) = store.load_settings_or_reset(fixed_now());
+    assert_eq!(loaded, AppSettings::default());
+    let issue = issue.expect("damaged settings are reported");
+    assert_eq!(issue, SettingsIssue::Damaged { kept_as: None });
+    assert!(!issue.allows_saving());
+    assert_eq!(fs::read(&settings).expect("read settings"), b"{oops");
 }
 
 #[test]
@@ -304,6 +355,120 @@ fn store_crud_scan_ordering_and_corrupt_file_isolation() {
     let scan_after = store.scan_lists().expect("scan after delete");
     assert_eq!(scan_after.lists.len(), 1);
     assert_eq!(scan_after.lists[0].id, newer.id);
+}
+
+#[test]
+fn startup_sets_damaged_lists_aside_and_leaves_newer_ones() {
+    let (_dir, store) = temp_store();
+    let mut older = ListDoc::new("Older list");
+    older.updated_at = Utc.with_ymd_and_hms(2026, 1, 1, 10, 0, 0).unwrap();
+    let mut newer = ListDoc::new("Newer list");
+    newer.updated_at = Utc.with_ymd_and_hms(2026, 2, 1, 12, 0, 0).unwrap();
+    store.save_list(&older).expect("save older");
+    store.save_list(&newer).expect("save newer");
+    let damaged_id = ListId::random();
+    let damaged = store.paths().list_path(damaged_id);
+    let from_newer_sorte = store.paths().list_path(ListId::random());
+    fs::write(&damaged, b"{oops").expect("write damaged list");
+    fs::write(&from_newer_sorte, br#"{"schema":99}"#).expect("write list from a newer Sorte");
+
+    let report = store.load_at_startup(fixed_now(), None);
+    let ids: Vec<ListId> = report.lists.iter().map(|list| list.id).collect();
+    assert_eq!(ids, [newer.id, older.id]);
+    let kept = store.paths().lists_dir().join(format!("{damaged_id}.json.corrupt-20261205T101500Z"));
+    assert_eq!(fs::read(&kept).expect("read kept list"), b"{oops");
+    assert_eq!(report.lists_set_aside, [kept]);
+    assert!(!damaged.exists());
+    assert_eq!(report.lists_left_in_place.len(), 1, "left in place: {:?}", report.lists_left_in_place);
+    let (left_path, left_error) = &report.lists_left_in_place[0];
+    assert_eq!(left_path, &from_newer_sorte);
+    assert!(matches!(left_error, StoreError::UnsupportedFutureSchema { found: 99, .. }), "got {left_error:?}");
+    assert_eq!(fs::read(&from_newer_sorte).expect("read list from a newer Sorte"), br#"{"schema":99}"#);
+    assert_eq!(report.settings, AppSettings::default());
+    assert_eq!(report.settings_issue, None);
+
+    // The kept file no longer ends in .json, so the next start does not meet it again.
+    let again = store.load_at_startup(fixed_now(), None);
+    assert!(again.lists_set_aside.is_empty(), "set aside again: {:?}", again.lists_set_aside);
+}
+
+#[test]
+fn startup_survives_a_lists_path_that_is_not_a_folder() {
+    let (_dir, store) = temp_store();
+    let saved = AppSettings { theme: ThemeMode::Dark, reduce_motion: true, ..AppSettings::default() };
+    store.save_settings(&saved).expect("save settings");
+    let lists = store.paths().lists_dir();
+    fs::remove_dir(&lists).expect("remove the lists folder");
+    fs::write(&lists, b"not a folder").expect("write a file in its place");
+    let data_dir_issue = Some(DataDirIssue::Damaged { kept_as: None });
+
+    let report = store.load_at_startup(fixed_now(), data_dir_issue.clone());
+    assert!(report.lists.is_empty(), "lists: {:?}", report.lists);
+    assert!(report.lists_unreadable.is_some(), "got {report:?}");
+    // The rest of the report still arrives: the saved settings, and the data-folder issue that
+    // resolving the folder reported.
+    assert_eq!(report.settings, saved);
+    assert_eq!(report.settings_issue, None);
+    assert_eq!(report.data_dir_issue, data_dir_issue);
+}
+
+#[cfg(unix)]
+#[test]
+fn damaged_lists_that_cannot_be_moved_stay_put() {
+    let (_dir, store) = temp_store();
+    let lists = store.paths().lists_dir();
+    let damaged = store.paths().list_path(ListId::random());
+    fs::write(&damaged, b"{oops").expect("write damaged list");
+    let _read_only = PermissionsGuard::set_mode(&lists, 0o555);
+    if permissions_are_ignored(&lists) {
+        return;
+    }
+
+    let report = store.load_at_startup(fixed_now(), None);
+    assert!(report.lists_set_aside.is_empty(), "set aside: {:?}", report.lists_set_aside);
+    assert_eq!(report.lists_left_in_place.len(), 1, "left in place: {:?}", report.lists_left_in_place);
+    let (left_path, left_error) = &report.lists_left_in_place[0];
+    assert_eq!(left_path, &damaged);
+    // The entry keeps the scan's error, which says why the list was not loaded.
+    assert_eq!(left_error.failure_kind(), FailureKind::Damaged, "got {left_error:?}");
+    assert_eq!(fs::read(&damaged).expect("read damaged list"), b"{oops");
+}
+
+#[test]
+fn store_errors_name_their_failure_kind_and_path() {
+    let file = PathBuf::from("data").join("lists").join("a.json");
+    let json_error = || serde_json::from_slice::<serde_json::Value>(b"{oops").unwrap_err();
+    let cases = [
+        (StoreError::NoProjectDirs, FailureKind::Internal, None),
+        (
+            StoreError::Io { path: file.clone(), source: ErrorKind::PermissionDenied.into() },
+            FailureKind::Io(ErrorKind::PermissionDenied),
+            Some(file.as_path()),
+        ),
+        (StoreError::Json { path: file.clone(), source: json_error() }, FailureKind::Damaged, Some(file.as_path())),
+        // JSON parsed from memory names no file.
+        (StoreError::Json { path: PathBuf::new(), source: json_error() }, FailureKind::Damaged, None),
+        (
+            StoreError::Serialize { path: file.clone(), source: json_error() },
+            FailureKind::Internal,
+            Some(file.as_path()),
+        ),
+        (StoreError::MissingSchema, FailureKind::Damaged, None),
+        (StoreError::UnsupportedFutureSchema { found: 99, supported: 1 }, FailureKind::Newer, None),
+        (StoreError::UnsupportedLegacySchema { found: 0, supported: 1 }, FailureKind::Damaged, None),
+        (StoreError::Validation(ValidationError::SpinDurationOutOfRange { secs: 0 }), FailureKind::Damaged, None),
+        (
+            StoreError::ListIdMismatch { expected: ListId::random(), found: ListId::random() },
+            FailureKind::Damaged,
+            None,
+        ),
+        (StoreError::AssetRef(AssetRefError::InvalidExtension("../png".to_owned())), FailureKind::Internal, None),
+        (StoreError::WorkerStopped, FailureKind::Internal, None),
+    ];
+    for (err, kind, path) in cases {
+        assert_eq!(err.failure_kind(), kind, "{err:?}");
+        assert_eq!(err.path(), path, "{err:?}");
+    }
 }
 
 #[test]
