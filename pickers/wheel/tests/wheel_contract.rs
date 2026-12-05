@@ -3,10 +3,10 @@ use std::f64::consts::TAU;
 use kurbo::Point;
 use proptest::prelude::*;
 use serde_json::json;
-use sorte_core::{Entry, ListDoc, Outcome};
+use sorte_core::{Entry, ListDoc, Outcome, Rgba8};
 use sorte_pickers::{
-    Assets, CosmeticRng, EventKind, Frame, ListView, Picker, PointerEvent, PointerPhase, Shown, SpinRequest,
-    TextEngine, Viewport, contract,
+    Assets, Cmd, CosmeticRng, EventKind, FontSource, Frame, ListView, Picker, PointerEvent, PointerPhase, Shown,
+    SpinRequest, TextEngine, Viewport, contract,
 };
 use sorte_wheel::WheelPicker;
 
@@ -187,4 +187,58 @@ proptest! {
 
         let _ = TAU;
     }
+}
+
+const NOTO_SANS: &[u8] = include_bytes!("../../../assets/fonts/NotoSans[wght].ttf");
+
+/// The test's own WCAG 2.1 contrast ratio: (lighter + 0.05) / (darker + 0.05) on the two colours'
+/// relative luminances, alpha ignored.
+fn wcag_contrast(a: sorte_pickers::peniko::Color, b: sorte_pickers::peniko::Color) -> f64 {
+    let [la, lb] = [a, b].map(|c| f64::from(c.discard_alpha().relative_luminance()));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+#[test]
+fn every_label_reaches_wcag_aa_against_the_slice_drawn_under_it() {
+    let mut doc = make_list(&[1; 12]);
+    for color in [Rgba8 { r: 128, g: 128, b: 128, a: 255 }, Rgba8 { r: 218, g: 54, b: 206, a: 255 }] {
+        let mut entry = Entry::new(format!("Item {}", doc.entries.len()));
+        entry.color = Some(color);
+        doc.entries.push(entry);
+    }
+    let view = ListView::new(&doc);
+    let mut picker = WheelPicker::new();
+    let settings = picker.settings_schema().validate(&json!({}));
+    let mut assets = Assets { text: TextEngine::new([FontSource::Embedded(NOTO_SANS)]).expect("load Noto Sans") };
+    picker.prepare(&view, &settings, vp_hd(), &mut assets).expect("prepare");
+
+    let mut frame = Frame::new(1280, 800, 1.0, sorte_pickers::peniko::Color::BLACK, 1.0 / 60.0);
+    picker.render_idle(&mut frame, 0.0, 0.0);
+    let Some(Cmd::Picture { picture, .. }) = frame.moving.cmds().first() else {
+        panic!("the moving layer starts with the wheel's picture");
+    };
+
+    // Each fill starts a slice, and the glyph runs after it are the label drawn on that slice.
+    let mut slices = Vec::new();
+    for cmd in picture.cmds() {
+        match cmd {
+            Cmd::Fill { color, .. } => slices.push((*color, 0_usize)),
+            Cmd::Glyphs { color: ink, .. } => {
+                let slice = slices.len().checked_sub(1).expect("a label drawn before any slice");
+                let (fill, runs) = &mut slices[slice];
+                let ratio = wcag_contrast(*ink, *fill);
+                assert!(
+                    ratio >= 4.5,
+                    "slice {slice} {:?}: label ink {:?} at {ratio:.2}:1",
+                    fill.to_rgba8(),
+                    ink.to_rgba8()
+                );
+                *runs += 1;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(slices.len(), 14, "one slice per entry");
+    let unlabelled: Vec<usize> = (0..slices.len()).filter(|&i| slices[i].1 == 0).collect();
+    assert!(unlabelled.is_empty(), "slices drawn without a label: {unlabelled:?}");
 }
