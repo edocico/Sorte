@@ -7,12 +7,12 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use chrono::{TimeZone, Utc};
+use chrono::{DateTime, TimeZone, Utc};
 use serde_json::json;
 use sorte_core::{Entry, ListDoc, ListId};
 use sorte_store::{
-    AppPaths, AppSettings, AutosaveWorker, Language, Store, StoreError, ThemeMode, WindowSize, parse_and_migrate_list,
-    write_atomic,
+    AppPaths, AppSettings, AutosaveWorker, DataDirIssue, Language, Store, StoreError, ThemeMode, WindowSize,
+    parse_and_migrate_list, write_atomic,
 };
 use tempfile::TempDir;
 
@@ -25,6 +25,11 @@ fn temp_store() -> (TempDir, Store) {
     let paths = AppPaths::with_dirs(config, data);
     let store = Store::open(paths).expect("open store");
     (dir, store)
+}
+
+/// The wall-clock instant every test that stamps a file name uses.
+fn fixed_now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 5, 10, 15, 0).unwrap()
 }
 
 /// Sets a folder's permission bits for one test and puts the old ones back when dropped, even
@@ -113,6 +118,78 @@ fn data_dir_override_lives_in_config_dir_and_can_be_cleared() {
     resolved.set_custom_data_dir(None).expect("clear override");
     let reset = AppPaths::from_config_and_default_data(config_dir, default_data.clone()).expect("reset resolution");
     assert_eq!(reset.data_dir(), default_data);
+}
+
+#[test]
+fn damaged_data_dir_pointer_falls_back_to_the_default_folder() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_dir = dir.path().join("cfg");
+    let default_data = dir.path().join("default_data");
+    let pointer = config_dir.join("data-dir.json");
+    fs::create_dir(&config_dir).expect("create config dir");
+    fs::write(&pointer, b"{oops").expect("write damaged pointer");
+
+    let (paths, issue) = AppPaths::from_config_or_default_data(config_dir.clone(), default_data.clone(), fixed_now());
+    let kept = config_dir.join("data-dir.json.corrupt-20261205T101500Z");
+    assert_eq!(paths.data_dir(), default_data);
+    assert_eq!(issue, Some(DataDirIssue::Damaged { kept_as: Some(kept.clone()) }));
+    assert_eq!(fs::read(&kept).expect("read kept pointer"), b"{oops");
+    assert!(!pointer.exists());
+
+    // Another damaged pointer set aside within the same second takes the next free name.
+    fs::write(&pointer, b"[1,").expect("write second damaged pointer");
+    let (_, issue) = AppPaths::from_config_or_default_data(config_dir.clone(), default_data, fixed_now());
+    let kept_again = config_dir.join("data-dir.json.corrupt-20261205T101500Z-1");
+    assert_eq!(issue, Some(DataDirIssue::Damaged { kept_as: Some(kept_again.clone()) }));
+    assert_eq!(fs::read(&kept_again).expect("read second kept pointer"), b"[1,");
+    assert_eq!(fs::read(&kept).expect("read first kept pointer"), b"{oops");
+}
+
+#[test]
+fn relative_data_dir_pointer_counts_as_damaged() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_dir = dir.path().join("cfg");
+    let default_data = dir.path().join("default_data");
+    fs::create_dir(&config_dir).expect("create config dir");
+    fs::write(config_dir.join("data-dir.json"), br#"{"data_dir":"relative/folder"}"#).expect("write pointer");
+
+    let (paths, issue) = AppPaths::from_config_or_default_data(config_dir, default_data.clone(), fixed_now());
+    assert_eq!(paths.data_dir(), default_data);
+    assert!(matches!(issue, Some(DataDirIssue::Damaged { kept_as: Some(_) })), "got {issue:?}");
+}
+
+#[test]
+fn unreadable_data_dir_pointer_is_left_in_place() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_dir = dir.path().join("cfg");
+    let default_data = dir.path().join("default_data");
+    let pointer = config_dir.join("data-dir.json");
+    fs::create_dir_all(&pointer).expect("create the pointer as a folder");
+
+    let (paths, issue) = AppPaths::from_config_or_default_data(config_dir, default_data.clone(), fixed_now());
+    assert_eq!(paths.data_dir(), default_data);
+    assert!(matches!(issue, Some(DataDirIssue::Unreadable { .. })), "got {issue:?}");
+    assert!(pointer.is_dir());
+}
+
+#[cfg(unix)]
+#[test]
+fn damaged_pointer_that_cannot_be_moved_stays_in_place() {
+    let dir = TempDir::new().expect("tempdir");
+    let config_dir = dir.path().join("cfg");
+    let default_data = dir.path().join("default_data");
+    let pointer = config_dir.join("data-dir.json");
+    fs::create_dir(&config_dir).expect("create config dir");
+    fs::write(&pointer, b"{oops").expect("write damaged pointer");
+    let _read_only = PermissionsGuard::set_mode(&config_dir, 0o555);
+    if permissions_are_ignored(&config_dir) {
+        return;
+    }
+
+    let (paths, issue) = AppPaths::from_config_or_default_data(config_dir, default_data.clone(), fixed_now());
+    assert_eq!(paths.data_dir(), default_data);
+    assert_eq!(issue, Some(DataDirIssue::Damaged { kept_as: None }));
+    assert_eq!(fs::read(&pointer).expect("read pointer"), b"{oops");
 }
 
 #[test]

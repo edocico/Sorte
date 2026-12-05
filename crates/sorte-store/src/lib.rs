@@ -7,6 +7,7 @@ mod atomic;
 mod autosave;
 mod migrate;
 mod paths;
+mod recovery;
 mod settings;
 mod store;
 
@@ -17,7 +18,7 @@ use sorte_core::{AssetRefError, ListId, ValidationError};
 pub use atomic::{write_atomic, write_json_atomic};
 pub use autosave::{AutosaveWorker, DEFAULT_DEBOUNCE};
 pub use migrate::parse_and_migrate_list;
-pub use paths::AppPaths;
+pub use paths::{AppPaths, DataDirIssue};
 pub use settings::{AppSettings, Language, ThemeMode, WindowSize};
 pub use store::{ListScan, ListSummary, Store};
 
