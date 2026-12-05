@@ -201,7 +201,12 @@ fn wcag_contrast(a: sorte_pickers::peniko::Color, b: sorte_pickers::peniko::Colo
 #[test]
 fn every_label_reaches_wcag_aa_against_the_slice_drawn_under_it() {
     let mut doc = make_list(&[1; 12]);
-    for color in [Rgba8 { r: 128, g: 128, b: 128, a: 255 }, Rgba8 { r: 218, g: 54, b: 206, a: 255 }] {
+    for color in [
+        Rgba8 { r: 128, g: 128, b: 128, a: 255 },
+        Rgba8 { r: 218, g: 54, b: 206, a: 255 },
+        Rgba8 { r: 0, g: 0, b: 128, a: 64 },
+        Rgba8 { r: 0, g: 0, b: 0, a: 0 },
+    ] {
         let mut entry = Entry::new(format!("Item {}", doc.entries.len()));
         entry.color = Some(color);
         doc.entries.push(entry);
@@ -218,11 +223,15 @@ fn every_label_reaches_wcag_aa_against_the_slice_drawn_under_it() {
         panic!("the moving layer starts with the wheel's picture");
     };
 
-    // Each fill starts a slice, and the glyph runs after it are the label drawn on that slice.
+    // Each fill starts a slice, drawn opaque, and the glyph runs after it are the label drawn on
+    // that slice.
     let mut slices = Vec::new();
     for cmd in picture.cmds() {
         match cmd {
-            Cmd::Fill { color, .. } => slices.push((*color, 0_usize)),
+            Cmd::Fill { color, .. } => {
+                assert_eq!(color.components[3], 1.0, "slice drawn translucent: {:?}", color.to_rgba8());
+                slices.push((*color, 0_usize));
+            }
             Cmd::Glyphs { color: ink, .. } => {
                 let slice = slices.len().checked_sub(1).expect("a label drawn before any slice");
                 let (fill, runs) = &mut slices[slice];
@@ -238,7 +247,7 @@ fn every_label_reaches_wcag_aa_against_the_slice_drawn_under_it() {
             _ => {}
         }
     }
-    assert_eq!(slices.len(), 14, "one slice per entry");
+    assert_eq!(slices.len(), 16, "one slice per entry");
     let unlabelled: Vec<usize> = (0..slices.len()).filter(|&i| slices[i].1 == 0).collect();
     assert!(unlabelled.is_empty(), "slices drawn without a label: {unlabelled:?}");
 }

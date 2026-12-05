@@ -39,6 +39,9 @@ const DIVIDER_COLOR: Color = Color::from_rgba8(15, 18, 24, 90);
 const DARK_INK: Color = Color::BLACK;
 /// Label ink on dark fills.
 const LIGHT_INK: Color = Color::WHITE;
+/// What a translucent entry colour is flattened over: slices are drawn opaque, so the ink is chosen
+/// against what is on screen, whatever the page.
+const TRANSLUCENT_BASE: Color = Color::WHITE;
 
 /// Normalized hub radius relative to the wheel radius; kept in sync between hit-testing and drawing.
 pub(crate) const HUB_RATIO: f64 = 0.115;
@@ -239,7 +242,7 @@ pub(crate) fn entry_at_point(slices: &[SliceArc], position: Point, viewport: Vie
 
 fn slice_color(explicit: Option<Color>, index: usize, count: usize) -> Color {
     if let Some(color) = explicit {
-        return color;
+        return flatten_over(color, TRANSLUCENT_BASE);
     }
     let len = PALETTE.len();
     let mut slot = index % len;
@@ -298,6 +301,15 @@ fn contrast_ratio(a: Color, b: Color) -> f64 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
+/// `fill` composited source-over onto the opaque `base` in gamma-encoded sRGB, as the renderers
+/// blend, returned with alpha 1.0; an opaque `fill` comes back bit-identical.
+fn flatten_over(fill: Color, base: Color) -> Color {
+    let [r, g, b, a] = fill.components;
+    let [kr, kg, kb, _] = base.components;
+    let over = |c: f32, k: f32| c * a + k * (1.0 - a);
+    Color::new([over(r, kr), over(g, kg), over(b, kb), 1.0])
+}
+
 fn wedge_path(radius: f64, start: f64, span: f64) -> BezPath {
     if span >= TAU - 1e-9 {
         return Circle::new(Point::ORIGIN, radius).to_path(0.05);
@@ -324,6 +336,7 @@ fn annulus_path(outer_r: f64, inner_r: f64) -> BezPath {
 
 #[cfg(test)]
 mod tests {
+    use peniko::color::Rgba8;
     use proptest::prelude::*;
 
     use super::*;
@@ -368,5 +381,18 @@ mod tests {
             prop_assert!(ratio >= 4.5, "{:?} on {:?}: {ratio:.2}:1", ink.to_rgba8(), rgb);
             prop_assert!(ratio >= contrast_ratio(other, fill), "the other ink contrasts more on {:?}", rgb);
         }
+    }
+
+    #[test]
+    fn translucent_entry_colours_are_flattened_over_white_and_inked_against_the_result() {
+        let navy = slice_color(Some(Color::from_rgba8(0, 0, 128, 64)), 0, 3);
+        assert_eq!(navy.to_rgba8(), Rgba8 { r: 191, g: 191, b: 223, a: 255 });
+        // Black reaches 11.7:1 on the flattened navy. The raw navy would have taken white, which
+        // reaches 1.8:1 on what is drawn.
+        assert_eq!(contrast_ink(navy), Color::BLACK, "ink on {:?}", navy.to_rgba8());
+        let clear = slice_color(Some(Color::from_rgba8(0, 0, 0, 0)), 0, 3);
+        assert_eq!(clear.to_rgba8(), Rgba8 { r: 255, g: 255, b: 255, a: 255 });
+        let cobalt = Color::from_rgb8(47, 118, 224);
+        assert_eq!(slice_color(Some(cobalt), 0, 3), cobalt, "an opaque entry colour is drawn as it is");
     }
 }
