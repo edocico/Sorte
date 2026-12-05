@@ -1,4 +1,5 @@
-//! Look-ahead event scheduling on Kira's audio clock with latency compensation and ratchet hysteresis.
+//! The live Kira engine: it syncs Kira's audio clock to wall time and plays the look-ahead planner's cues on it, with
+//! latency compensation.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -10,15 +11,15 @@ use kira::sound::PlaybackState;
 use kira::sound::static_sound::{StaticSoundData, StaticSoundHandle};
 use kira::track::{TrackBuilder, TrackHandle};
 use kira::{AudioManager, AudioManagerSettings, Decibels, Easing, PlaybackRate, StartTime, Tween};
-use sorte_core::{SoundChoice, Sounds};
-use sorte_pickers::{EventKind, TimedEvent};
+use sorte_core::Sounds;
+use sorte_pickers::TimedEvent;
 
 use crate::AudioError;
 use crate::backend::{AudioAnchor, TelemetryBackendSettings, TelemetryCpalBackend};
+use crate::schedule::{ClockMap, Cue, Lookahead};
 use crate::synth::{synth_arrive_sound, synth_ratchet_sound, synth_start_sound, synth_tick_sound};
 
 const INTERNAL_BUFFER_FRAMES: usize = 32;
-const MIN_LOOKAHEAD_S: f64 = 0.200;
 const OFFSET_WINDOW_S: f64 = 2.0;
 const DRIFT_THRESHOLD_S: f64 = 0.003;
 const RATCHET_ENTER_DT_S: f64 = 0.040; // 25 ticks/s
@@ -114,12 +115,12 @@ pub struct AudioEngine {
 
     queued: VecDeque<QueuedSound>,
     ratchet_handle: Option<StaticSoundHandle>,
-    ratchet_active: bool,
+    lookahead: Lookahead,
+    /// The cues of the current pass, kept so their storage is reused.
+    cues: Vec<Cue>,
     scheduled_ticks: u64,
     late_ticks: u64,
     limit_errors: u64,
-    next_event_cursor: usize,
-    start_played: bool,
 }
 
 impl fmt::Debug for AudioEngine {
@@ -189,12 +190,11 @@ impl AudioEngine {
             trim_ms: trim_ms.clamp(-100.0, 100.0),
             queued: VecDeque::with_capacity(64),
             ratchet_handle: None,
-            ratchet_active: false,
+            lookahead: Lookahead::default(),
+            cues: Vec::new(),
             scheduled_ticks: 0,
             late_ticks: 0,
             limit_errors: 0,
-            next_event_cursor: 0,
-            start_played: false,
         })
     }
 
@@ -300,6 +300,12 @@ impl AudioEngine {
         (self.l_cpal_s + self.trim_ms * 1e-3).max(0.0)
     }
 
+    /// The lead, in seconds, from a draw request to the choreography's t = 0, long enough to schedule its first events
+    /// in time: [`recommended_preroll_s`] for this device, where `d_ui_s` is how long the UI takes to show a frame.
+    pub fn preroll_s(&self, d_ui_s: f64) -> f64 {
+        recommended_preroll_s(self.callback_period_s(), self.effective_latency_s(), d_ui_s)
+    }
+
     fn chunk_ms(&self) -> f64 {
         (INTERNAL_BUFFER_FRAMES as f64 / f64::from(self.sample_rate.max(8000))) * 1000.0
     }
@@ -311,12 +317,22 @@ impl AudioEngine {
         })
     }
 
+    /// How wall time maps onto Kira's clock now; `None` until the callbacks have synced the offset.
+    fn clock_map(&self) -> Option<ClockMap> {
+        let offset_s = self.min_offset_s?;
+        Some(ClockMap {
+            offset_s,
+            latency_s: self.effective_latency_s(),
+            cb_period_s: self.callback_period_s(),
+            chunk_ms: self.chunk_ms(),
+            clock_ms: self.current_clock_ms(),
+        })
+    }
+
     /// Clears future scheduled sounds and prepares event cursor for a new choreography.
     pub fn begin_spin(&mut self) {
         self.cancel_all_future();
-        self.next_event_cursor = 0;
-        self.start_played = false;
-        self.ratchet_active = false;
+        self.lookahead = Lookahead::default();
     }
 
     /// Cancels all queued future sounds beyond the current callback period.
@@ -331,13 +347,13 @@ impl AudioEngine {
         if let Some(mut rh) = self.ratchet_handle.take() {
             rh.stop(Tween { duration: Duration::from_millis(20), ..Default::default() });
         }
-        self.ratchet_active = false;
+        self.lookahead.rewind(usize::MAX);
     }
 
     /// Cancels old future events and re-schedules from `new_events` anchored at `w0_wall`.
     pub fn on_manual_stop(&mut self, new_events: &[TimedEvent], sounds: &Sounds, now: Instant, w0_wall: Instant) {
         self.cancel_all_future();
-        self.next_event_cursor = 0;
+        self.lookahead.rewind(0);
         self.schedule_spin_events(w0_wall, now, new_events, sounds, 0.0);
     }
 
@@ -350,113 +366,17 @@ impl AudioEngine {
         sounds: &Sounds,
         current_omega: f64,
     ) {
-        let Some(offset_s) = self.min_offset_s else {
+        let Some(map) = self.clock_map() else {
             return;
         };
-        let eff_lat_s = self.effective_latency_s();
-        let cb_period_s = self.callback_period_s();
-        let lookahead_s = (eff_lat_s + 3.0 * cb_period_s).max(MIN_LOOKAHEAD_S);
-        let now_s = now.saturating_duration_since(self.origin).as_secs_f64();
-        let horizon_wall_s = now_s + lookahead_s;
         let w0_s = w0_wall.saturating_duration_since(self.origin).as_secs_f64();
-        let late_cutoff_ms = self.current_clock_ms() + cb_period_s * 1000.0;
-        let chunk_ms = self.chunk_ms();
-
-        while self.next_event_cursor < events.len() {
-            let idx = self.next_event_cursor;
-            let ev = events[idx];
-            let ev_wall_s = w0_s + ev.t;
-            if ev_wall_s > horizon_wall_s {
-                break;
-            }
-            self.next_event_cursor += 1;
-
-            let c_ms = target_clock_ms(ev_wall_s, offset_s, eff_lat_s, chunk_ms);
-            if c_ms <= late_cutoff_ms {
-                self.late_ticks += 1;
-                continue;
-            }
-            let c_time = ClockTime::from_ticks_f64(self.clock_id, c_ms.max(0.0));
-
-            match ev.kind {
-                EventKind::Start => {
-                    self.start_played = true;
-                    if !matches!(sounds.start, SoundChoice::Off) {
-                        let snd = self.start_sound.clone().start_time(StartTime::ClockTime(c_time));
-                        match self.track.play(snd) {
-                            Ok(handle) => self.queued.push_back(QueuedSound { target_clock_ms: c_ms, handle }),
-                            Err(_) => self.limit_errors += 1,
-                        }
-                    }
-                }
-                EventKind::Tick { strength } => {
-                    if matches!(sounds.ticks, SoundChoice::Off) {
-                        continue;
-                    }
-                    let local_dt = next_tick_dt_s(events, idx);
-                    let use_ratchet = update_ratchet_hysteresis(self.ratchet_active, local_dt);
-
-                    if use_ratchet && !self.ratchet_active {
-                        self.ratchet_active = true;
-                        let start_tween = Tween {
-                            start_time: StartTime::ClockTime(c_time),
-                            duration: Duration::from_millis(20),
-                            easing: Easing::Linear,
-                        };
-                        let snd = self
-                            .ratchet_sound
-                            .clone()
-                            .start_time(StartTime::ClockTime(c_time))
-                            .fade_in_tween(start_tween);
-                        match self.track.play(snd) {
-                            Ok(h) => self.ratchet_handle = Some(h),
-                            Err(_) => self.limit_errors += 1,
-                        }
-                    } else if !use_ratchet && self.ratchet_active {
-                        self.ratchet_active = false;
-                        if let Some(mut rh) = self.ratchet_handle.take() {
-                            rh.stop(Tween {
-                                start_time: StartTime::ClockTime(c_time),
-                                duration: Duration::from_millis(30),
-                                easing: Easing::Linear,
-                            });
-                        }
-                    }
-
-                    if !self.ratchet_active {
-                        let db = Decibels(-6.0 * (1.0 - strength.clamp(0.0, 1.0)));
-                        let snd = self.tick_sound.clone().volume(db).start_time(StartTime::ClockTime(c_time));
-                        match self.track.play(snd) {
-                            Ok(handle) => {
-                                self.scheduled_ticks += 1;
-                                self.queued.push_back(QueuedSound { target_clock_ms: c_ms, handle });
-                            }
-                            Err(_) => self.limit_errors += 1,
-                        }
-                    }
-                }
-                EventKind::Arrive => {
-                    if let Some(mut rh) = self.ratchet_handle.take() {
-                        rh.stop(Tween {
-                            start_time: StartTime::ClockTime(c_time),
-                            duration: Duration::from_millis(30),
-                            easing: Easing::Linear,
-                        });
-                        self.ratchet_active = false;
-                    }
-                    if !matches!(sounds.end, SoundChoice::Off) {
-                        let snd = self.arrive_sound.clone().start_time(StartTime::ClockTime(c_time));
-                        match self.track.play(snd) {
-                            Ok(handle) => {
-                                self.scheduled_ticks += 1;
-                                self.queued.push_back(QueuedSound { target_clock_ms: c_ms, handle });
-                            }
-                            Err(_) => self.limit_errors += 1,
-                        }
-                    }
-                }
-            }
+        let now_s = now.saturating_duration_since(self.origin).as_secs_f64();
+        let mut cues = std::mem::take(&mut self.cues);
+        self.late_ticks += self.lookahead.plan(&map, w0_s, now_s, events, sounds, &mut cues);
+        for cue in cues.drain(..) {
+            self.apply_cue(cue);
         }
+        self.cues = cues;
 
         if let Some(ref mut rh) = self.ratchet_handle {
             let rate = (0.7 + current_omega.abs() * 0.015).clamp(0.65, 1.8);
@@ -465,6 +385,63 @@ impl AudioEngine {
             rh.set_playback_rate(PlaybackRate(rate), tw);
             rh.set_volume(Decibels(vol_db), tw);
         }
+    }
+
+    /// Hands one planned cue to Kira, at its clock time.
+    fn apply_cue(&mut self, cue: Cue) {
+        match cue {
+            Cue::Start { at_ms } => {
+                self.queue_sound(self.start_sound.clone(), at_ms);
+            }
+            Cue::Tick { at_ms, gain_db } => {
+                if self.queue_sound(self.tick_sound.clone().volume(Decibels(gain_db)), at_ms) {
+                    self.scheduled_ticks += 1;
+                }
+            }
+            Cue::RatchetOn { at_ms } => {
+                let at = self.clock_time(at_ms);
+                let fade_in = Tween { start_time: at, duration: Duration::from_millis(20), easing: Easing::Linear };
+                let snd = self.ratchet_sound.clone().start_time(at).fade_in_tween(fade_in);
+                match self.track.play(snd) {
+                    Ok(handle) => self.ratchet_handle = Some(handle),
+                    Err(_) => self.limit_errors += 1,
+                }
+            }
+            Cue::RatchetOff { at_ms } => {
+                if let Some(mut rh) = self.ratchet_handle.take() {
+                    rh.stop(Tween {
+                        start_time: self.clock_time(at_ms),
+                        duration: Duration::from_millis(30),
+                        easing: Easing::Linear,
+                    });
+                }
+            }
+            Cue::Arrive { at_ms } => {
+                if self.queue_sound(self.arrive_sound.clone(), at_ms) {
+                    self.scheduled_ticks += 1;
+                }
+            }
+        }
+    }
+
+    /// Plays `sound` at clock time `at_ms` and keeps its handle, so a cancel can still stop it. Returns `false`, and
+    /// counts a limit error, when the track has no voice left.
+    fn queue_sound(&mut self, sound: StaticSoundData, at_ms: f64) -> bool {
+        let at = self.clock_time(at_ms);
+        match self.track.play(sound.start_time(at)) {
+            Ok(handle) => {
+                self.queued.push_back(QueuedSound { target_clock_ms: at_ms, handle });
+                true
+            }
+            Err(_) => {
+                self.limit_errors += 1;
+                false
+            }
+        }
+    }
+
+    fn clock_time(&self, at_ms: f64) -> StartTime {
+        StartTime::ClockTime(ClockTime::from_ticks_f64(self.clock_id, at_ms.max(0.0)))
     }
 
     /// Returns a snapshot of audio telemetry for debug overlays.
@@ -479,7 +456,7 @@ impl AudioEngine {
             late_ticks: self.late_ticks,
             limit_errors: self.limit_errors,
             xruns: self.anchor.xrun_count(),
-            ratchet_active: self.ratchet_active,
+            ratchet_active: self.lookahead.ratchet(),
             synced: self.min_offset_s.is_some(),
             available: true,
         }
@@ -509,6 +486,13 @@ impl AudioController {
     /// Returns `true` if live audio output is active.
     pub fn is_available(&self) -> bool {
         self.engine.is_some()
+    }
+
+    /// The lead, in seconds, from a draw request to the choreography's t = 0 (see [`AudioEngine::preroll_s`]).
+    /// Without a device it is the 60 ms floor, or `d_ui_s` when longer, so a run without sound takes the same path as
+    /// one with sound.
+    pub fn preroll_s(&self, d_ui_s: f64) -> f64 {
+        self.engine.as_ref().map_or_else(|| recommended_preroll_s(0.0, 0.0, d_ui_s), |engine| engine.preroll_s(d_ui_s))
     }
 
     /// Polls clock/wall anchor alignment.
@@ -571,14 +555,4 @@ impl AudioController {
     pub fn metrics(&self) -> AudioMetrics {
         self.engine.as_ref().map_or_else(AudioMetrics::default, AudioEngine::metrics)
     }
-}
-
-fn next_tick_dt_s(events: &[TimedEvent], idx: usize) -> Option<f64> {
-    let cur = events[idx];
-    for ev in &events[idx + 1..] {
-        if matches!(ev.kind, EventKind::Tick { .. }) {
-            return Some((ev.t - cur.t).max(0.0));
-        }
-    }
-    None
 }
