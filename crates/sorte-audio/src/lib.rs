@@ -4,6 +4,7 @@
 
 mod backend;
 mod engine;
+mod schedule;
 mod synth;
 
 pub use engine::{
@@ -37,6 +38,12 @@ mod tests {
 
         let c_ms = target_clock_ms(1.500, 0.250, 0.035, 64.0 / 48.0);
         assert!((c_ms - (1215.0 + 2.0 / 3.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn silent_preroll_is_the_60_ms_floor() {
+        assert_eq!(AudioController::silent().preroll_s(2.0 / 60.0), 0.060);
+        assert_eq!(AudioController::silent().preroll_s(0.1), 0.1);
     }
 
     #[test]
