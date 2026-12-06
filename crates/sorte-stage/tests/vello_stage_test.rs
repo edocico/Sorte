@@ -62,6 +62,9 @@ fn vello_stage_renders_sharp_blurred_and_resized_frames_without_validation_error
             audio_synced: false,
             audio_latency_ms: 0.0,
             audio_xruns: 0,
+            audio_late_ticks: 0,
+            audio_limit_errors: 0,
+            audio_preroll_ms: 60.0,
         },
     );
     let out_blur = stage.render_frame(&blurred).expect("render blurred frame");

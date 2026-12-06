@@ -27,10 +27,15 @@ pub struct DebugStats {
     pub audio_latency_ms: f64,
     /// Total hardware audio xruns.
     pub audio_xruns: u64,
+    /// Spin events skipped because Kira would have got them too late (AudioMetrics::late_ticks).
+    pub audio_late_ticks: u64,
+    /// Sounds refused because the sub-track's 256 voices were busy (AudioMetrics::limit_errors).
+    pub audio_limit_errors: u64,
+    /// Pre-roll a key or button spin would use now, in ms.
+    pub audio_preroll_ms: f64,
 }
 
-/// Paints a compact telemetry panel into the top-left corner of `frame.top`.
-pub fn draw_debug_overlay(frame: &mut Frame, text: &mut TextEngine, stats: &DebugStats) {
+fn debug_overlay_lines(stats: &DebugStats, width: u32, height: u32) -> [String; 2] {
     let fps = if stats.period_ms > 0.0 { 1000.0 / stats.period_ms } else { 0.0 };
     let mode_str = match stats.clock_mode {
         Mode::Warmup => "warmup",
@@ -40,15 +45,24 @@ pub fn draw_debug_overlay(frame: &mut Frame, text: &mut TextEngine, stats: &Debu
     };
     let line_1 = format!(
         "{} | {}x{} @ {:.1} Hz ({:.2} ms) | clock: {} | drop: {}",
-        stats.backend, frame.width, frame.height, fps, stats.period_ms, mode_str, stats.dropped_frames
+        stats.backend, width, height, fps, stats.period_ms, mode_str, stats.dropped_frames
     );
     let line_2 = format!(
-        "blur: {} | audio: {} ({:.1} ms, xrun: {})",
+        "blur: {} | audio: {} ({:.1} ms, xrun: {}, late: {}, limit: {}) | pre-roll: {:.0} ms",
         if stats.blur_active { "on" } else { "off" },
         if stats.audio_synced { "sync" } else { "idle" },
         stats.audio_latency_ms,
-        stats.audio_xruns
+        stats.audio_xruns,
+        stats.audio_late_ticks,
+        stats.audio_limit_errors,
+        stats.audio_preroll_ms,
     );
+    [line_1, line_2]
+}
+
+/// Paints a compact telemetry panel into the top-left corner of `frame.top`.
+pub fn draw_debug_overlay(frame: &mut Frame, text: &mut TextEngine, stats: &DebugStats) {
+    let [line_1, line_2] = debug_overlay_lines(stats, frame.width, frame.height);
 
     let font_px = 13.0_f32;
     let shaped_1 = text.line(&line_1, font_px, TextStyle::Mono);
@@ -71,5 +85,30 @@ pub fn draw_debug_overlay(frame: &mut Frame, text: &mut TextEngine, stats: &Debu
     }
     for run in &shaped_2.runs {
         frame.top.glyphs(run, Affine::translate((12.0 + pad_x, base_y_2)), PILL_TEXT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hud_lines_show_late_events_and_voice_limit_errors() {
+        let stats = DebugStats {
+            backend: "vello-cpu",
+            period_ms: 16.67,
+            clock_mode: Mode::Locked,
+            dropped_frames: 0,
+            blur_active: false,
+            audio_synced: true,
+            audio_latency_ms: 31.9,
+            audio_xruns: 1,
+            audio_late_ticks: 3,
+            audio_limit_errors: 2,
+            audio_preroll_ms: 65.3,
+        };
+        let lines = debug_overlay_lines(&stats, 640, 480);
+        assert_eq!(lines[0], "vello-cpu | 640x480 @ 60.0 Hz (16.67 ms) | clock: locked | drop: 0");
+        assert_eq!(lines[1], "blur: off | audio: sync (31.9 ms, xrun: 1, late: 3, limit: 2) | pre-roll: 65 ms");
     }
 }

@@ -41,6 +41,9 @@ fn cpu_stage_renders_wheel_and_debug_overlay_without_skipped_glyphs() {
             audio_synced: false,
             audio_latency_ms: 0.0,
             audio_xruns: 0,
+            audio_late_ticks: 0,
+            audio_limit_errors: 0,
+            audio_preroll_ms: 60.0,
         },
     );
 

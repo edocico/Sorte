@@ -1212,16 +1212,16 @@ impl AppController {
 
         if self.show_debug_overlay {
             let am = self.audio.metrics();
-            let stats = DebugStats {
-                backend: backend_label,
-                period_ms: self.clock.period() * 1000.0,
+            let preroll_ms = self.audio.preroll_s(self.ui_delay_s()) * 1000.0;
+            let stats = debug_stats(
+                backend_label,
+                self.clock.period() * 1000.0,
                 clock_mode,
-                dropped_frames: self.dropped_frames,
-                blur_active: blur_enabled && frame.motion_blur.is_some(),
-                audio_synced: am.synced,
-                audio_latency_ms: am.l_cpal_ms,
-                audio_xruns: am.xruns,
-            };
+                self.dropped_frames,
+                blur_enabled && frame.motion_blur.is_some(),
+                &am,
+                preroll_ms,
+            );
             draw_debug_overlay(&mut frame, &mut self.assets.text, &stats);
         }
 
@@ -1292,6 +1292,30 @@ impl AppController {
 
 fn secs_between(from: Instant, to: Instant) -> f64 {
     if to >= from { to.duration_since(from).as_secs_f64() } else { -from.duration_since(to).as_secs_f64() }
+}
+
+fn debug_stats(
+    backend: &'static str,
+    period_ms: f64,
+    clock_mode: sorte_anim::clock::Mode,
+    dropped_frames: u32,
+    blur_active: bool,
+    audio: &sorte_audio::AudioMetrics,
+    preroll_ms: f64,
+) -> DebugStats {
+    DebugStats {
+        backend,
+        period_ms,
+        clock_mode,
+        dropped_frames,
+        blur_active,
+        audio_synced: audio.synced,
+        audio_latency_ms: audio.l_cpal_ms,
+        audio_xruns: audio.xruns,
+        audio_late_ticks: audio.late_ticks,
+        audio_limit_errors: audio.limit_errors,
+        audio_preroll_ms: preroll_ms,
+    }
 }
 
 fn single_line(text: &str) -> String {
@@ -2352,5 +2376,24 @@ mod tests {
         assert!(arrived);
         assert!(arrived_t <= 8.0 + 1.0 / 60.0 + 1e-6, "arrived_t {arrived_t}");
         assert_eq!(ctrl.pending_result().expect("pending result").outcome.selected, drawn);
+    }
+
+    #[test]
+    fn debug_stats_carry_the_audio_engine_counters() {
+        let metrics = sorte_audio::AudioMetrics {
+            late_ticks: 4,
+            limit_errors: 1,
+            xruns: 2,
+            synced: true,
+            l_cpal_ms: 31.9,
+            ..Default::default()
+        };
+        let stats = debug_stats("vello-cpu", 16.67, sorte_anim::clock::Mode::Locked, 0, false, &metrics, 60.0);
+        assert_eq!(stats.audio_late_ticks, 4);
+        assert_eq!(stats.audio_limit_errors, 1);
+        assert_eq!(stats.audio_xruns, 2);
+        assert!(stats.audio_synced);
+        assert!((stats.audio_latency_ms - 31.9).abs() < 1e-12);
+        assert!((stats.audio_preroll_ms - 60.0).abs() < 1e-12);
     }
 }
