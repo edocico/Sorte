@@ -274,6 +274,18 @@ impl FrameClock {
         self.epoch.checked_add(since_epoch)
     }
 
+    /// Animated time at wall instant `at`: `anchor.1 + (at − anchor instant)`, measured by the
+    /// wall clock from the latest (re)anchor; negative offsets are allowed. It holds until the
+    /// next re-anchor, and a stall moves `t` with the wall clock anyway.
+    pub fn t_at(&self, at: Instant) -> Seconds {
+        let s = if at >= self.epoch {
+            at.duration_since(self.epoch).as_secs_f64()
+        } else {
+            -self.epoch.duration_since(at).as_secs_f64()
+        };
+        self.anchor.1 + (s - self.anchor.0)
+    }
+
     /// Places a frame that starts at `now`, and advances animated time.
     pub fn tick(&mut self, now: Instant) -> FrameTick {
         self.tick_with(now, false)
@@ -952,6 +964,24 @@ mod tests {
         assert!((restart.t - ticks[299].t - gap).abs() < 1e-8);
         assert_eq!(restart.vsync, ticks[299].vsync + 16);
         assert_eq!(clock.mode(), Mode::Warmup);
+    }
+
+    #[test]
+    fn t_at_maps_wall_instants_through_the_latest_anchor() {
+        let times: Vec<f64> = (0..300).map(|i| i as f64 * P_TRUE).collect();
+        let (mut clock, _) = run(&times);
+        let s_r = times[299] + 0.0975;
+        let r = clock.tick_restart(at(&clock, s_r));
+
+        let ahead = clock.t_at(at(&clock, s_r + 0.065));
+        let before = clock.t_at(at(&clock, s_r - 0.010));
+        assert!((ahead - (r.t + 0.065)).abs() < 1e-9, "ahead {ahead} vs {}", r.t + 0.065);
+        assert!((before - (r.t - 0.010)).abs() < 1e-9, "before {before} vs {}", r.t - 0.010);
+
+        for k in 1..=5 {
+            clock.tick(at(&clock, s_r + f64::from(k) * P_TRUE));
+        }
+        assert!((clock.t_at(at(&clock, s_r + 0.065)) - ahead).abs() < 1e-9);
     }
 
     #[test]

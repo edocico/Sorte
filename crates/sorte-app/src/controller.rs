@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::ops::RangeInclusive;
 use std::sync::mpsc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use peniko::Color;
@@ -121,15 +121,15 @@ pub struct PickerFieldView {
     pub kind: PickerFieldKind,
 }
 
+const UI_DELAY_PERIODS: f64 = 2.0;
+
 /// Active choreography state while a spin is in flight.
 struct ActiveSpin {
     choreo: Box<dyn Choreography>,
     outcome: Outcome,
-    start_clock_t: f64,
-    last_t: f64,
     w0_wall: Instant,
-    last_wall: Instant,
-    restart_needed: bool,
+    origin_clock_t: Option<f64>,
+    last_t: Option<f64>,
 }
 
 /// Live drag preview kept out of `ListDoc`, `UndoHistory`, and autosave until slider release.
@@ -853,18 +853,12 @@ impl AppController {
 
         let choreo = self.picker.choreograph(&outcome, &req, &mut CosmeticRng::from_os());
         self.audio.poll_sync(now);
+        let preroll = if fling.is_some() { 0.0 } else { self.audio.preroll_s(self.ui_delay_s()) };
+        let w0 = now + Duration::from_secs_f64(preroll);
         self.audio.begin_spin();
-        self.audio.schedule_spin_events(now, now, choreo.events(), &self.doc.settings.sounds, fling.unwrap_or(0.0));
+        self.audio.schedule_spin_events(w0, now, choreo.events(), &self.doc.settings.sounds, fling.unwrap_or(0.0));
 
-        self.active_spin = Some(ActiveSpin {
-            choreo,
-            outcome,
-            start_clock_t: 0.0,
-            last_t: 0.0,
-            w0_wall: now,
-            last_wall: now,
-            restart_needed: true,
-        });
+        self.active_spin = Some(ActiveSpin { choreo, outcome, w0_wall: w0, origin_clock_t: None, last_t: None });
         self.hover_label = None;
         self.scene_dirty = true;
         true
@@ -875,16 +869,14 @@ impl AppController {
         let Some(active) = &mut self.active_spin else {
             return false;
         };
-        let wall_advance = now.saturating_duration_since(active.last_wall).as_secs_f64();
-        let elapsed = (active.last_t + wall_advance).max(0.0);
+        let elapsed = secs_between(active.w0_wall, now).max(0.0);
         let Some(replanned) = active.choreo.replan_stop(elapsed) else {
             return false;
         };
         active.choreo = replanned;
-        active.last_t = 0.0;
         active.w0_wall = now;
-        active.last_wall = now;
-        active.restart_needed = true;
+        active.origin_clock_t = None;
+        active.last_t = None;
         self.audio.on_manual_stop(active.choreo.events(), &self.doc.settings.sounds, now, now);
         self.scene_dirty = true;
         true
@@ -1148,22 +1140,26 @@ impl AppController {
         let mut clock_mode = self.clock.mode();
 
         if let Some(mut active) = self.active_spin.take() {
-            let ft = if active.restart_needed {
-                let ft = self.clock.tick_restart(now);
-                active.start_clock_t = ft.t;
-                active.w0_wall = self.clock.vsync_instant(ft.vsync).unwrap_or(now);
-                active.restart_needed = false;
-                ft
-            } else {
-                self.clock.tick(now)
+            let (ft, origin) = match active.origin_clock_t {
+                Some(origin) => (self.clock.tick(now), origin),
+                None => {
+                    let ft = self.clock.tick_restart(now);
+                    let origin = self.clock.t_at(active.w0_wall);
+                    active.origin_clock_t = Some(origin);
+                    (ft, origin)
+                }
             };
             self.dropped_frames = self.dropped_frames.saturating_add(ft.dropped);
             clock_mode = ft.mode;
 
-            let t = (ft.t - active.start_clock_t).max(0.0);
-            active.last_t = t;
-            active.last_wall = now;
-            active.choreo.render(&mut frame, t);
+            let t = ft.t - origin;
+            if t < 0.0 {
+                self.picker.render_idle(&mut frame, self.rest, 0.0);
+                active.last_t = None;
+            } else {
+                active.choreo.render(&mut frame, t);
+                active.last_t = Some(t);
+            }
 
             self.audio.schedule_spin_events(
                 active.w0_wall,
@@ -1173,7 +1169,7 @@ impl AppController {
                 frame.motion_blur.map_or(0.0, |b| b.omega),
             );
 
-            if t >= active.choreo.duration() {
+            if active.last_t.is_some_and(|t| t >= active.choreo.duration()) {
                 self.rest = active.choreo.rest();
                 self.idle_since = now;
                 let shown_id = match active.choreo.shown() {
@@ -1273,9 +1269,17 @@ impl AppController {
         self.save_settings_later();
     }
 
+    fn ui_delay_s(&self) -> f64 {
+        UI_DELAY_PERIODS * self.clock.period()
+    }
+
     fn touch_summary(&mut self) {
         self.summaries.upsert(ListSummary::from_doc(&self.doc));
     }
+}
+
+fn secs_between(from: Instant, to: Instant) -> f64 {
+    if to >= from { to.duration_since(from).as_secs_f64() } else { -from.duration_since(to).as_secs_f64() }
 }
 
 fn single_line(text: &str) -> String {
@@ -2169,5 +2173,96 @@ mod tests {
         assert_eq!(ctrl.doc().title, "Lunch");
         assert_eq!(ctrl.doc().entries.len(), 6);
         assert_eq!(ctrl.doc().entries[5].text, "Ramen");
+    }
+
+    #[test]
+    fn spin_waits_one_preroll_after_the_request_showing_the_rest_state() {
+        let (_dir, mut ctrl, start) = test_controller();
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        ctrl.set_nominal_hz(60.0);
+        assert!(ctrl.set_spin_duration(2));
+        let idle = ctrl.step_frame(start, vp, "vello-cpu", false).0;
+
+        let press = start + Duration::from_millis(100);
+        assert!(ctrl.start_spin(None, press));
+        let w0 = ctrl.active_spin.as_ref().expect("active spin").w0_wall;
+        let preroll = secs_between(press, w0);
+        assert!((preroll - 0.060).abs() < 1e-6, "got preroll {preroll}");
+
+        for k in 0..=12 {
+            let now = press + Duration::from_secs_f64(f64::from(k) / 60.0);
+            let (frame, _) = ctrl.step_frame(now, vp, "vello-cpu", false);
+            let t = ctrl.active_spin.as_ref().expect("still spinning").last_t;
+            if secs_between(now, w0) >= 1.0 / 60.0 {
+                assert_eq!(t, None, "step {k}");
+                assert_eq!(frame, idle, "step {k}");
+                assert!(frame.motion_blur.is_none());
+            } else if secs_between(w0, now) >= 1.0 / 60.0 {
+                assert!(t.is_some_and(|v| v > 0.0), "step {k}: {t:?}");
+                assert!(frame.motion_blur.is_some(), "step {k}");
+            }
+            if let Some(t) = t {
+                assert!((t - secs_between(w0, now)).abs() <= 1.0 / 60.0 + 1e-9, "step {k}: {t}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_fling_starts_moving_at_once() {
+        let (_dir, mut ctrl, start) = test_controller();
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        ctrl.set_nominal_hz(60.0);
+        let _ = ctrl.step_frame(start, vp, "vello-cpu", false);
+
+        let press = start + Duration::from_millis(100);
+        assert!(ctrl.start_spin(Some(25.0), press));
+        assert_eq!(ctrl.active_spin.as_ref().expect("active spin").w0_wall, press);
+
+        let (frame, _) = ctrl.step_frame(press, vp, "vello-cpu", false);
+        assert_eq!(ctrl.active_spin.as_ref().expect("active spin").last_t, Some(0.0));
+        assert!(frame.motion_blur.is_some());
+    }
+
+    #[test]
+    fn a_long_frame_gap_during_the_pre_roll_never_runs_time_backwards() {
+        let (_dir, mut ctrl, start) = test_controller();
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        ctrl.set_nominal_hz(60.0);
+        assert!(ctrl.set_spin_duration(10));
+        let _ = ctrl.step_frame(start, vp, "vello-cpu", false);
+
+        let press = start + Duration::from_millis(100);
+        assert!(ctrl.start_spin(None, press));
+        let drawn = ctrl.active_spin.as_ref().expect("active spin").outcome.selected;
+        let drawn_text = ctrl.doc().entry(drawn).expect("drawn entry").text.clone();
+
+        let mut extra_gap = Duration::ZERO;
+        let mut mid_gap_added = false;
+        let mut prev_t: Option<f64> = None;
+        let mut arrived = false;
+
+        for k in 0..1000 {
+            if k == 1 {
+                extra_gap += Duration::from_secs(2);
+            } else if !mid_gap_added && prev_t.is_some_and(|t| t > 5.0) {
+                extra_gap += Duration::from_secs(2);
+                mid_gap_added = true;
+            }
+            let now = press + Duration::from_secs_f64(f64::from(k) / 60.0) + extra_gap;
+            let (_frame, done) = ctrl.step_frame(now, vp, "vello-cpu", false);
+            if done {
+                arrived = true;
+                break;
+            }
+            let cur_t = ctrl.active_spin.as_ref().expect("active spin").last_t;
+            if let Some(prev) = prev_t {
+                let cur = cur_t.expect("time must never revert to None during pre-roll/spin");
+                assert!(cur >= prev, "time ran backwards: {cur} < {prev}");
+            }
+            prev_t = cur_t;
+        }
+
+        assert!(arrived, "spin should arrive within 1000 frames");
+        assert_eq!(ctrl.pending_result().expect("pending result").winner_text, drawn_text);
     }
 }
