@@ -34,6 +34,7 @@ slint-build.workspace = true
 
 [dev-dependencies]
 i-slint-backend-testing.workspace = true
+proptest.workspace = true
 rspolib.workspace = true
 tempfile.workspace = true
 

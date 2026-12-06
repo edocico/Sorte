@@ -5,6 +5,8 @@
 mod controller;
 mod fonts;
 mod locale;
+#[cfg_attr(not(test), allow(dead_code))]
+mod models;
 mod registry;
 #[cfg(test)]
 mod test_support;
