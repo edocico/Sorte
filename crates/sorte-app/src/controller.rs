@@ -18,7 +18,9 @@ use sorte_pickers::{
     Shown, SpinRequest, Viewport,
 };
 use sorte_stage::{DebugStats, draw_debug_overlay};
-use sorte_store::{AppSettings, AutosaveWorker, Language, ListSummary, Store, StoreError, ThemeMode, WindowSize};
+use sorte_store::{
+    AppSettings, AutosaveWorker, Language, ListSummaries, ListSummary, Store, StoreError, ThemeMode, WindowSize,
+};
 
 use crate::locale::{UiLanguage, resolve_language};
 use crate::notices::{Notice, Notices, Warning};
@@ -96,7 +98,7 @@ pub struct AppController {
     app_settings: AppSettings,
     /// The OS's language, which the "System" language preference follows.
     os_language: UiLanguage,
-    summaries: Vec<ListSummary>,
+    summaries: ListSummaries,
     doc: ListDoc,
     history: UndoHistory,
 
@@ -157,7 +159,8 @@ impl AppController {
         app_settings.active_list_id = Some(doc.id);
         store.save_settings(&app_settings)?;
 
-        let summaries = store.scan_lists().map(|s| s.lists).unwrap_or_else(|_| vec![ListSummary::from_doc(&doc)]);
+        let mut summaries = ListSummaries::new(scan.lists);
+        summaries.upsert(ListSummary::from_doc(&doc));
         let autosave = AutosaveWorker::new(store.clone());
         let registry = PickerRegistry::default();
         let picker = registry.instantiate_or_default(&doc.picker);
@@ -205,7 +208,7 @@ impl AppController {
 
     /// Returns metadata for all saved lists ordered newest-first.
     pub fn summaries(&self) -> &[ListSummary] {
-        &self.summaries
+        self.summaries.as_slice()
     }
 
     /// Returns `true` while a choreography is running.
@@ -702,6 +705,7 @@ impl AppController {
         }
         self.doc.history.clear();
         self.doc.updated_at = Utc::now();
+        self.touch_summary();
         self.autosave.schedule_list(self.doc.clone());
     }
 
@@ -785,7 +789,7 @@ impl AppController {
                 self.prepared = false;
                 self.scene_dirty = true;
             }
-            self.refresh_summaries();
+            self.touch_summary();
             self.autosave.schedule_list(self.doc.clone());
         }
     }
@@ -876,7 +880,7 @@ impl AppController {
         }
         self.flush_storage()?;
         self.store.delete_list(id)?;
-        self.refresh_summaries();
+        self.summaries.remove(id);
 
         if self.doc.id == id {
             if let Some(first) = self.summaries.first()
@@ -1106,7 +1110,7 @@ impl AppController {
     fn invalidate_scene_and_save(&mut self) {
         self.prepared = false;
         self.scene_dirty = true;
-        self.refresh_summaries();
+        self.touch_summary();
         self.autosave.schedule_list(self.doc.clone());
     }
 
@@ -1122,20 +1126,12 @@ impl AppController {
         self.prepared = false;
         self.scene_dirty = true;
         self.app_settings.active_list_id = Some(self.doc.id);
-        self.refresh_summaries();
+        self.touch_summary();
         self.autosave.schedule_settings(self.app_settings.clone());
     }
 
-    fn refresh_summaries(&mut self) {
-        if let Ok(scan) = self.store.scan_lists() {
-            self.summaries = scan.lists;
-        }
-        if let Some(pos) = self.summaries.iter().position(|s| s.id == self.doc.id) {
-            self.summaries[pos] = ListSummary::from_doc(&self.doc);
-        } else {
-            self.summaries.insert(0, ListSummary::from_doc(&self.doc));
-        }
-        self.summaries.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+    fn touch_summary(&mut self) {
+        self.summaries.upsert(ListSummary::from_doc(&self.doc));
     }
 }
 
@@ -1592,5 +1588,52 @@ mod tests {
 
         let ctrl = crate::test_support::ctrl_with(store);
         assert_eq!(ctrl.notices(), &[Notice { id: 1, warning: Warning::ListsSkipped { count: 1 } }]);
+    }
+
+    #[test]
+    fn edits_update_summaries_without_rescanning_the_lists_folder() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        let stray = ListDoc::new("Stray");
+        sorte_store::write_json_atomic(&ctrl.store.paths().list_path(stray.id), &stray).expect("write stray");
+
+        assert!(ctrl.set_title("Renamed".into()));
+        assert_eq!(ctrl.summaries().len(), 1);
+        assert_eq!(ctrl.summaries()[0].title, "Renamed");
+    }
+
+    #[test]
+    fn summaries_follow_create_switch_edit_and_delete() {
+        let (_dir, mut ctrl, mut now) = test_controller();
+        let a = ctrl.doc().id;
+        fn titles(c: &AppController) -> Vec<&str> {
+            c.summaries().iter().map(|s| s.title.as_str()).collect()
+        }
+
+        ctrl.create_new_list("B".into(), now).expect("create B");
+        let b = ctrl.doc().id;
+        assert_eq!(titles(&ctrl), ["B", "Pranzo"]);
+
+        ctrl.switch_list(a, now).expect("switch A");
+        assert_eq!(titles(&ctrl), ["B", "Pranzo"]);
+
+        assert!(ctrl.set_title("A2".into()));
+        assert_eq!(titles(&ctrl), ["A2", "B"]);
+
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        let _ = ctrl.step_frame(now, vp, "vello-cpu", false);
+        assert!(ctrl.start_spin(None, now));
+        for _ in 0..1500 {
+            now += Duration::from_millis(16);
+            let (_, arrived) = ctrl.step_frame(now, vp, "vello-cpu", false);
+            if arrived {
+                break;
+            }
+        }
+        ctrl.apply_result_action(ResultAction::Done);
+        ctrl.clear_history();
+        assert_eq!(titles(&ctrl), ["A2", "B"]);
+
+        ctrl.delete_list(b, now).expect("delete B");
+        assert_eq!(titles(&ctrl), ["A2"]);
     }
 }

@@ -23,7 +23,7 @@ pub use paths::{AppPaths, DataDirIssue};
 pub use recovery::{SettingsIssue, StartupReport};
 pub use report::{IoChannel, IoOp, IoReport, IoReporter};
 pub use settings::{AppSettings, Language, ThemeMode, WindowSize};
-pub use store::{ListScan, ListSummary, Store};
+pub use store::{ListScan, ListSummaries, ListSummary, Store};
 
 /// Errors returned while reading, validating or persisting files in [`Store`].
 #[derive(Debug, thiserror::Error)]

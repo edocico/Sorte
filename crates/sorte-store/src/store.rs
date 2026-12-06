@@ -40,6 +40,77 @@ impl ListSummary {
     }
 }
 
+/// Canonical ordering for saved list summaries: newest `updated_at` first, then `ListId`.
+pub(crate) fn newest_first(a: &ListSummary, b: &ListSummary) -> std::cmp::Ordering {
+    b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id))
+}
+
+/// In-memory collection of [`ListSummary`] items ordered newest-first.
+///
+/// Built once from startup's directory scan and updated on edits/switches/deletes; list files
+/// modified externally on disk appear only after restarting.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ListSummaries {
+    items: Vec<ListSummary>,
+}
+
+impl ListSummaries {
+    /// Builds an ordered collection, keeping only the newest summary for any duplicate [`ListId`].
+    pub fn new(mut items: Vec<ListSummary>) -> Self {
+        items.sort_by(newest_first);
+        let mut deduped: Vec<ListSummary> = Vec::with_capacity(items.len());
+        for item in items {
+            if !deduped.iter().any(|existing| existing.id == item.id) {
+                deduped.push(item);
+            }
+        }
+        Self { items: deduped }
+    }
+
+    /// Returns all summaries ordered newest-first.
+    pub fn as_slice(&self) -> &[ListSummary] {
+        &self.items
+    }
+
+    /// Looks up the summary for `id`, if present.
+    pub fn get(&self, id: ListId) -> Option<&ListSummary> {
+        self.items.iter().find(|s| s.id == id)
+    }
+
+    /// Returns the newest summary, if any.
+    pub fn first(&self) -> Option<&ListSummary> {
+        self.items.first()
+    }
+
+    /// Inserts or replaces `summary` and places it in newest-first order.
+    pub fn upsert(&mut self, summary: ListSummary) {
+        if let Some(pos) = self.items.iter().position(|s| s.id == summary.id) {
+            self.items.remove(pos);
+        }
+        let insert_at = self.items.partition_point(|s| newest_first(s, &summary) == std::cmp::Ordering::Less);
+        self.items.insert(insert_at, summary);
+    }
+
+    /// Removes the summary for `id`, returning whether one existed.
+    pub fn remove(&mut self, id: ListId) -> bool {
+        let Some(pos) = self.items.iter().position(|s| s.id == id) else {
+            return false;
+        };
+        self.items.remove(pos);
+        true
+    }
+
+    /// Number of tracked lists.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` when no lists are tracked.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
 /// Result of scanning `lists/`: valid lists sorted by `updated_at` descending plus any corrupt files.
 #[derive(Debug, Default)]
 pub struct ListScan {
@@ -148,7 +219,7 @@ impl Store {
             }
         }
 
-        scan.lists.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+        scan.lists.sort_by(newest_first);
         Ok(scan)
     }
 
@@ -191,4 +262,56 @@ fn attach_path(err: StoreError, path: &Path) -> StoreError {
 
 fn ensure_dir(path: &Path) -> Result<(), StoreError> {
     fs::create_dir_all(path).map_err(|source| StoreError::Io { path: path.to_path_buf(), source })
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::TimeZone;
+
+    use super::*;
+
+    fn summary(id_low: u128, secs: i64, title: &str) -> ListSummary {
+        ListSummary {
+            id: format!("00000000-0000-0000-0000-{id_low:012x}").parse().unwrap(),
+            title: title.to_owned(),
+            picker: "wheel".to_owned(),
+            entry_count: 2,
+            visible_count: 2,
+            updated_at: Utc.timestamp_opt(secs, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn summaries_stay_newest_first_through_upserts_and_removals() {
+        let a = summary(10, 100, "A");
+        let b = summary(20, 200, "B");
+        let c = summary(30, 300, "C");
+        let mut s = ListSummaries::new(vec![a.clone(), b.clone(), c.clone()]);
+        assert_eq!(s.as_slice().iter().map(|x| x.id).collect::<Vec<_>>(), [c.id, b.id, a.id]);
+
+        let a_new = ListSummary { updated_at: Utc.timestamp_opt(400, 0).unwrap(), ..a.clone() };
+        s.upsert(a_new);
+        assert_eq!(s.as_slice().iter().map(|x| x.id).collect::<Vec<_>>(), [a.id, c.id, b.id]);
+
+        let d = summary(5, 200, "D"); // same timestamp as B, smaller ListId
+        s.upsert(d.clone());
+        assert_eq!(s.as_slice().iter().map(|x| x.id).collect::<Vec<_>>(), [a.id, c.id, d.id, b.id]);
+
+        assert!(s.remove(c.id));
+        assert_eq!(s.as_slice().iter().map(|x| x.id).collect::<Vec<_>>(), [a.id, d.id, b.id]);
+        assert!(!s.remove(c.id));
+        assert_eq!(s.get(d.id), Some(&d));
+        assert_eq!(s.first().map(|x| x.id), Some(a.id));
+        assert_eq!(s.len(), 3);
+        assert!(!s.is_empty());
+    }
+
+    #[test]
+    fn summaries_keep_the_newest_copy_of_a_repeated_id() {
+        let old = summary(1, 100, "old");
+        let newer = summary(1, 200, "new");
+        let s = ListSummaries::new(vec![old.clone(), newer]);
+        assert_eq!(s.len(), 1);
+        assert_eq!(s.get(old.id).map(|x| x.title.as_str()), Some("new"));
+    }
 }
