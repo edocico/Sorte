@@ -13,6 +13,7 @@ use i_slint_backend_testing::{ElementHandle, TestingBackend, TestingBackendOptio
 use slint::platform::{Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::private_unstable_api::re_exports::ColorScheme;
 use slint::{Color, ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel};
+use sorte_core::SoundChoice;
 use sorte_pickers::Viewport;
 use tempfile::TempDir;
 
@@ -117,14 +118,26 @@ fn press_with(ui: &MainWindow, modifier: Key, text: impl Into<SharedString>) {
     ui.window().dispatch_event(WindowEvent::KeyReleased { text: modifier });
 }
 
-/// Clicks the centre of the element with the id `id` in `main.slint` with the left button,
-/// after settling, so that the items inside `if` and `for` exist.
-fn click(ui: &MainWindow, id: &str) {
+/// First visible element with id `id` in `main.slint`, after settling.
+fn element(ui: &MainWindow, id: &str) -> ElementHandle {
     settle();
     ElementHandle::find_by_element_id(ui, &format!("MainWindow::{id}"))
         .next()
         .unwrap_or_else(|| panic!("no element with the id {id}"))
-        .mock_single_click(PointerEventButton::Left);
+}
+
+/// First visible element with accessible label `label`, after settling.
+fn by_label(ui: &MainWindow, label: &str) -> ElementHandle {
+    settle();
+    ElementHandle::find_by_accessible_label(ui, label)
+        .next()
+        .unwrap_or_else(|| panic!("no element with the label {label}"))
+}
+
+/// Clicks the centre of the element with the id `id` in `main.slint` with the left button,
+/// after settling, so that the items inside `if` and `for` exist.
+fn click(ui: &MainWindow, id: &str) {
+    element(ui, id).mock_single_click(PointerEventButton::Left);
 }
 
 /// A call counter and a callback that bumps it. The callback holds only the counter: a spy that
@@ -682,4 +695,137 @@ fn typing_several_entries_keeps_the_keyboard_in_the_add_field() {
     press(&ui, "b");
     press(&ui, Key::Return);
     assert_eq!(*seen.borrow(), ["a", "b"]);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn sync_ui_keeps_the_entries_model_in_place() {
+    let h = wired_window();
+    let before = h.ui.get_entries();
+    let first = by_type(&h.ui, "CheckBox").remove(0);
+    let sushi_id: SharedString = h.ctrl.borrow().doc().entries[1].id.to_string().into();
+
+    h.ui.invoke_step_entry_weight(sushi_id, 1);
+    assert!(h.ui.get_entries() == before, "sync_ui must mutate VecModel in place");
+    assert_eq!(before.row_data(1).unwrap().weight, 2);
+    assert!(first.is_valid(), "existing row widget handle must remain valid");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn an_entry_checkbox_follows_undo() {
+    let h = wired_window();
+    let cb = by_type(&h.ui, "CheckBox").remove(0);
+    cb.invoke_accessible_default_action();
+    settle();
+    assert!(!h.ctrl.borrow().doc().entries[0].enabled);
+
+    h.ui.invoke_undo();
+    settle();
+    assert_eq!(cb.accessible_checked(), Some(true));
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn a_sound_switch_follows_undo() {
+    let h = wired_window();
+    h.ui.set_active_tab(1);
+    let sw = by_label(&h.ui, "Spin start sound");
+    sw.mock_single_click(PointerEventButton::Left);
+    settle();
+    assert_eq!(h.ctrl.borrow().doc().settings.sounds.start, SoundChoice::Off);
+
+    h.ui.invoke_undo();
+    settle();
+    assert_eq!(sw.accessible_checked(), Some(true));
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn a_sound_switch_refused_during_a_spin_snaps_back() {
+    let h = wired_window();
+    let before = h.ctrl.borrow().doc().settings.sounds.start.clone();
+    let _ = h.ctrl.borrow_mut().step_frame(
+        Instant::now(),
+        Viewport { width: 800, height: 600, scale: 1.0 },
+        "vello-cpu",
+        false,
+    );
+    h.ui.invoke_spin_or_stop();
+    assert!(h.ctrl.borrow().is_spinning());
+
+    h.ui.set_active_tab(1);
+    let sw = by_label(&h.ui, "Spin start sound");
+    sw.mock_single_click(PointerEventButton::Left);
+    settle();
+
+    assert_eq!(sw.accessible_checked(), Some(true));
+    assert_eq!(h.ctrl.borrow().doc().settings.sounds.start, before);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn the_title_field_shows_the_title_after_undo() {
+    let h = wired_window();
+    let title = by_type(&h.ui, "LineEdit")
+        .into_iter()
+        .find(|el| el.accessible_value().as_deref() == Some("Pranzo"))
+        .expect("title LineEdit");
+    title.set_accessible_value("Cena");
+    h.ui.invoke_commit_list_title("Cena".into());
+    settle();
+    h.ui.invoke_undo();
+    settle();
+    assert_eq!(title.accessible_value().as_deref(), Some("Pranzo"));
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn an_entry_draft_survives_an_edit_of_another_row() {
+    let h = wired_window();
+    let sushi = by_type(&h.ui, "LineEdit")
+        .into_iter()
+        .find(|el| el.accessible_value().as_deref() == Some("Sushi"))
+        .expect("Sushi LineEdit");
+    sushi.set_accessible_value("Sush");
+    let pizza_id: SharedString = h.ctrl.borrow().doc().entries[0].id.to_string().into();
+
+    h.ui.invoke_step_entry_weight(pizza_id, 1);
+    settle();
+    assert!(sushi.is_valid());
+    assert_eq!(sushi.accessible_value().as_deref(), Some("Sush"));
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn the_entry_row_remove_button_fits_the_side_panel() {
+    let assert_inside = |inner: &ElementHandle, outer: &ElementHandle, outer_name: &str| {
+        let ip = inner.absolute_position();
+        let is = inner.size();
+        let op = outer.absolute_position();
+        let os = outer.size();
+        assert!(
+            ip.x >= op.x && ip.y >= op.y && ip.x + is.width <= op.x + os.width && ip.y + is.height <= op.y + os.height,
+            "inner ({}, {} + {}x{}) outside {outer_name} ({}, {} + {}x{})",
+            ip.x,
+            ip.y,
+            is.width,
+            is.height,
+            op.x,
+            op.y,
+            os.width,
+            os.height,
+        );
+    };
+
+    let h = wired_window();
+    for lang in [UiLanguage::En, UiLanguage::It] {
+        h.ctrl.borrow_mut().set_os_language(lang);
+        sync_ui(&h.ui, &h.ctrl.borrow());
+        let x = by_label(&h.ui, "✕");
+        let panel = element(&h.ui, "side-panel");
+        let list = element(&h.ui, "entry-list");
+        assert_inside(&x, &panel, "side-panel");
+        assert_inside(&x, &list, "entry-list");
+    }
 }

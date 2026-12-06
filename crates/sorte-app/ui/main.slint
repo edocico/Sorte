@@ -529,7 +529,7 @@ export component MainWindow inherits Window {
                 }
 
                 // Right side panel (Entries / Look / Results)
-                Rectangle {
+                side-panel := Rectangle {
                     width: 410px;
                     background: Tokens.bg-panel;
                     border-width: 1px;
@@ -577,10 +577,13 @@ export component MainWindow inherits Window {
                                     vertical-alignment: center;
                                 }
                                 title-edit := LineEdit {
+                                    property <string> committed: root.list-title;
+                                    changed committed => { self.text = self.committed; }
                                     horizontal-stretch: 1;
                                     text: root.list-title;
                                     accepted(val) => {
                                         root.commit-list-title(val);
+                                        self.text = self.committed;
                                         root.focus-shortcuts();
                                     }
                                 }
@@ -633,7 +636,7 @@ export component MainWindow inherits Window {
                                 font-size: 12px;
                             }
 
-                            ListView {
+                            entry-list := ListView {
                                 vertical-stretch: 1;
                                 for row[idx] in root.entries: Rectangle {
                                     height: 44px;
@@ -691,15 +694,19 @@ export component MainWindow inherits Window {
                                         }
 
                                         CheckBox {
-                                            checked: row.enabled;
+                                            checked <=> row.enabled;
                                             toggled => { root.toggle-entry-enabled(row.id); }
                                         }
                                         entry-text-edit := LineEdit {
+                                            property <string> committed: row.text;
+                                            changed committed => { self.text = self.committed; }
                                             horizontal-stretch: 1;
+                                            min-width: 80px;
                                             text: row.text;
                                             font-size: 13px;
                                             accepted(t) => {
                                                 root.set-entry-text(row.id, t);
+                                                self.text = self.committed;
                                                 root.focus-shortcuts();
                                             }
                                         }
@@ -894,17 +901,17 @@ export component MainWindow inherits Window {
                             }
                             Switch {
                                 text: @tr("Spin start sound");
-                                checked: root.sound-start;
+                                checked <=> root.sound-start;
                                 toggled => { root.set-sound-enabled(0, self.checked); }
                             }
                             Switch {
                                 text: @tr("Slice ticks");
-                                checked: root.sound-ticks;
+                                checked <=> root.sound-ticks;
                                 toggled => { root.set-sound-enabled(1, self.checked); }
                             }
                             Switch {
                                 text: @tr("Arrival chime");
-                                checked: root.sound-end;
+                                checked <=> root.sound-end;
                                 toggled => { root.set-sound-enabled(2, self.checked); }
                             }
                         }
@@ -1277,7 +1284,7 @@ export component MainWindow inherits Window {
 
                     Switch {
                         text: @tr("Reduce motion");
-                        checked: root.pref-reduce-motion;
+                        checked <=> root.pref-reduce-motion;
                         toggled => { root.set-pref-reduce-motion(self.checked); }
                     }
 

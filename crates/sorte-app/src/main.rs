@@ -5,7 +5,6 @@
 mod controller;
 mod fonts;
 mod locale;
-#[cfg_attr(not(test), allow(dead_code))]
 mod models;
 mod registry;
 #[cfg(test)]
@@ -490,10 +489,9 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         ui.on_commit_list_title(move |val| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if ctrl.set_title(val.into()) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
-            }
+            ctrl.set_title(val.into());
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
         });
     }
 
@@ -731,9 +729,10 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         ui.on_set_sound_enabled(move |slot, enabled| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if slot >= 0 && ctrl.set_sound_enabled(slot as usize, enabled) {
-                sync_ui(&win, &ctrl);
+            if slot >= 0 {
+                ctrl.set_sound_enabled(slot as usize, enabled);
             }
+            sync_ui(&win, &ctrl);
         });
     }
 
@@ -961,7 +960,9 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
             count: e.count as i32,
         })
         .collect();
-    ui.set_entries(ModelRc::new(VecModel::from(entry_rows)));
+    if let Some(model) = models::sync_model(&ui.get_entries(), entry_rows, |a, b| a == b) {
+        ui.set_entries(model);
+    }
 
     let history_rows: Vec<HistoryRow> = doc
         .history
@@ -1000,7 +1001,9 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
             }
         })
         .collect();
-    ui.set_history(ModelRc::new(VecModel::from(history_rows)));
+    if let Some(model) = models::sync_model(&ui.get_history(), history_rows, |a, b| a == b) {
+        ui.set_history(model);
+    }
 
     let picker_rows: Vec<PickerOption> = ctrl
         .picker_options()
@@ -1013,7 +1016,9 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
             active: p.active,
         })
         .collect();
-    ui.set_pickers(ModelRc::new(VecModel::from(picker_rows)));
+    if let Some(model) = models::sync_model(&ui.get_pickers(), picker_rows, |a, b| a == b) {
+        ui.set_pickers(model);
+    }
 
     let field_rows: Vec<SchemaFieldRow> = ctrl
         .picker_schema_fields()
@@ -1114,7 +1119,9 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
             active: s.id == doc.id,
         })
         .collect();
-    ui.set_lists(ModelRc::new(VecModel::from(list_rows)));
+    if let Some(model) = models::sync_model(&ui.get_lists(), list_rows, |a, b| a == b) {
+        ui.set_lists(model);
+    }
 
     ui.set_pref_theme(theme_index(prefs.theme));
     ui.set_pref_lang(match prefs.language {
