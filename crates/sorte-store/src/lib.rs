@@ -7,17 +7,21 @@ mod atomic;
 mod autosave;
 mod migrate;
 mod paths;
+mod recovery;
+mod report;
 mod settings;
 mod store;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sorte_core::{AssetRefError, ListId, ValidationError};
 
 pub use atomic::{write_atomic, write_json_atomic};
 pub use autosave::{AutosaveWorker, DEFAULT_DEBOUNCE};
 pub use migrate::parse_and_migrate_list;
-pub use paths::AppPaths;
+pub use paths::{AppPaths, DataDirIssue};
+pub use recovery::{SettingsIssue, StartupReport};
+pub use report::{IoChannel, IoOp, IoReport, IoReporter};
 pub use settings::{AppSettings, Language, ThemeMode, WindowSize};
 pub use store::{ListScan, ListSummary, Store};
 
@@ -100,4 +104,57 @@ pub enum StoreError {
     /// Background autosave worker has already stopped.
     #[error("autosave worker thread has stopped")]
     WorkerStopped,
+}
+
+impl StoreError {
+    /// What kind of failure this is.
+    pub fn failure_kind(&self) -> FailureKind {
+        match self {
+            Self::Io { source, .. } => FailureKind::Io(source.kind()),
+            Self::Json { .. }
+            | Self::MissingSchema
+            | Self::UnsupportedLegacySchema { .. }
+            | Self::Validation(_)
+            | Self::ListIdMismatch { .. } => FailureKind::Damaged,
+            Self::UnsupportedFutureSchema { .. } => FailureKind::Newer,
+            Self::NoProjectDirs | Self::Serialize { .. } | Self::AssetRef(_) | Self::WorkerStopped => {
+                FailureKind::Internal
+            }
+        }
+    }
+
+    /// The file or folder the error is about, when it names one: the path of an I/O error, of
+    /// JSON read from a file, or of a file whose JSON could not be serialized.
+    pub fn path(&self) -> Option<&Path> {
+        match self {
+            Self::Io { path, .. } | Self::Serialize { path, .. } => Some(path),
+            // JSON parsed from bytes in memory has an empty path.
+            Self::Json { path, .. } => (!path.as_os_str().is_empty()).then_some(path.as_path()),
+            Self::NoProjectDirs
+            | Self::MissingSchema
+            | Self::UnsupportedFutureSchema { .. }
+            | Self::UnsupportedLegacySchema { .. }
+            | Self::Validation(_)
+            | Self::ListIdMismatch { .. }
+            | Self::AssetRef(_)
+            | Self::WorkerStopped => None,
+        }
+    }
+}
+
+/// What kind of failure a [`StoreError`] is, for code that decides what to do about a file or
+/// how to explain the failure to the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The file system refused the operation: the file or folder is missing, not permitted,
+    /// read-only, full, and so on.
+    Io(std::io::ErrorKind),
+    /// The file's contents cannot be used: invalid JSON, a missing or retired schema version,
+    /// a document that fails validation, or a list stored under another list's id.
+    Damaged,
+    /// The file was written by a newer version of Sorte.
+    Newer,
+    /// Not about a file's contents: no standard application folders, a document that cannot be
+    /// serialized, a bad asset reference, or an autosave worker that has stopped.
+    Internal,
 }
