@@ -623,3 +623,63 @@ fn an_add_during_a_spin_keeps_the_text() {
     assert_eq!(h.ui.get_new_entry_text(), "x");
     assert_eq!(h.ui.get_entries().row_count(), 6);
 }
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn enter_on_the_empty_add_field_gives_the_keyboard_back() {
+    let ui = test_window();
+    let (adds, add) = counter();
+    ui.on_add_entries(move |_| {
+        add();
+        true
+    });
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    click(&ui, "add-edit");
+    press(&ui, Key::Return);
+    assert_eq!(adds.get(), 0, "Return on an empty add field must not submit");
+
+    press(&ui, Key::Space);
+    assert_eq!(spins.get(), 1, "Space draws once Return on empty field restores shortcuts");
+    assert_eq!(ui.get_new_entry_text(), "");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn ctrl_z_in_the_empty_add_field_undoes_the_list() {
+    let ui = test_window();
+    let (undos, undo) = counter();
+    ui.on_undo(undo);
+    let (redos, redo) = counter();
+    ui.on_redo(redo);
+
+    click(&ui, "add-edit");
+    press_with(&ui, Key::Control, "z");
+    assert_eq!(undos.get(), 1);
+    press_with(&ui, Key::Control, "y");
+    assert_eq!(redos.get(), 1);
+
+    press(&ui, "a");
+    press_with(&ui, Key::Control, "z");
+    assert_eq!(undos.get(), 1, "non-empty field keeps Ctrl+Z as text-level undo");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn typing_several_entries_keeps_the_keyboard_in_the_add_field() {
+    let ui = test_window();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&seen);
+    ui.on_add_entries(move |val| {
+        record.borrow_mut().push(val.to_string());
+        true
+    });
+
+    click(&ui, "add-edit");
+    press(&ui, "a");
+    press(&ui, Key::Return);
+    press(&ui, "b");
+    press(&ui, Key::Return);
+    assert_eq!(*seen.borrow(), ["a", "b"]);
+}

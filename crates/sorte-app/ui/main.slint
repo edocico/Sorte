@@ -598,8 +598,22 @@ export component MainWindow inherits Window {
                                     placeholder-text: @tr("Add entry or paste lines…");
                                     key-pressed(ev) => {
                                         if (ev.text == Key.Return && !ev.modifiers.shift) {
-                                            root.submit-new-entries();
+                                            if (root.new-entry-text == "") {
+                                                root.focus-shortcuts();
+                                            } else {
+                                                root.submit-new-entries();
+                                            }
                                             return accept;
+                                        }
+                                        if (root.new-entry-text == "" && (ev.modifiers.control || ev.modifiers.meta)) {
+                                            if (ev.text == "y" || ev.text == "Z" || (ev.modifiers.shift && ev.text == "z")) {
+                                                root.redo();
+                                                return accept;
+                                            }
+                                            if (ev.text == "z") {
+                                                root.undo();
+                                                return accept;
+                                            }
                                         }
                                         return reject;
                                     }

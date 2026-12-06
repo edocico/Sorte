@@ -123,8 +123,8 @@ Su macOS Slint 1.18 aggiunge sempre un menu dell'app fisso (Informazioni standar
 **Flusso principale**
 
 1. All'avvio si riapre l'ultima lista usata.
-2. L'utente scrive o incolla le voci; la scena si aggiorna mentre digita.
-3. Spazio avvia l'estrazione: il core decide l'esito, il picker lo anima.
+2. L'utente scrive o incolla le voci nel campo di aggiunta; dopo Invio il cursore resta nel campo per inserirne più di fila, la scena si aggiorna subito, e Invio a campo vuoto (o Esc) restituisce la tastiera alle scorciatoie.
+3. Spazio (oppure Ctrl+Invio direttamente da un campo di testo) avvia l'estrazione: il core decide l'esito, il picker lo anima.
 4. All'arrivo partono suono e confetti, poi compare la sovrapposizione risultato.
 5. L'azione scelta aggiorna lista e cronologia; Spazio riparte dal punto 3.
 
@@ -132,9 +132,10 @@ Su macOS Slint 1.18 aggiunge sempre un menu dell'app fisso (Informazioni standar
 
 | Tasto | Azione |
 | --- | --- |
-| Spazio o Ctrl+Invio | Estrai (Spazio solo quando il cursore non è in un campo di testo) |
-| Invio, Esc | Conferma l'azione evidenziata, chiudi il risultato (Esc vale come Fatto) |
-| Ctrl+Z, Ctrl+Shift+Z | Annulla, ripeti |
+| Spazio o Ctrl+Invio | Estrai (Spazio fuori dai campi di testo; Ctrl+Invio anche nei campi, eccetto modali aperte) |
+| Maiusc+Invio | Va a capo nel campo di aggiunta senza inviare |
+| Invio, Esc | Conferma l'azione evidenziata o chiude il risultato (Esc vale come Fatto); nel campo di aggiunta vuoto (o con Esc) restituisce il focus alle scorciatoie |
+| Ctrl+Z, Ctrl+Shift+Z (o Ctrl+Y) | Annulla, ripeti (nel campo di aggiunta vuoto agiscono sulla lista; con testo agiscono sul campo) |
 | Ctrl+N | Nuova lista |
 | Ctrl+F | Cerca tra le voci |
 | Ctrl+1 … Ctrl+9 | Passa al picker in quella posizione del registro (1 la ruota, 2 la gara) |
