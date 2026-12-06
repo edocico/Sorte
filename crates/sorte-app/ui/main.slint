@@ -154,6 +154,17 @@ export component MainWindow inherits Window {
     in-out property <bool> about-open: false;
     in-out property <bool> menu-open: false;
 
+    // Opening or closing an overlay, from Slint or from Rust, and switching tabs hand the
+    // keyboard to the shortcuts. On opening, no field behind the overlay keeps receiving keys and
+    // the result's Return reaches shortcut-scope; on closing and on a tab switch, the `if` that
+    // held the focused item is gone. A change handler runs only when the value changes.
+    changed result-open => { root.focus-shortcuts(); }
+    changed lists-open => { root.focus-shortcuts(); }
+    changed settings-open => { root.focus-shortcuts(); }
+    changed about-open => { root.focus-shortcuts(); }
+    changed menu-open => { root.focus-shortcuts(); }
+    changed active-tab => { root.focus-shortcuts(); }
+
     // Global preferences (0 = System, 1 = Light/It, 2 = Dark/En)
     in-out property <int> pref-theme: 0;
     in-out property <int> pref-lang: 0;
@@ -230,6 +241,8 @@ export component MainWindow inherits Window {
 
     // Hands the keyboard back to the window shortcuts. Focus doesn't come back by itself: when
     // an `if` or `for` rebuild destroys the focused item, keys reach no handler until this runs.
+    // Every overlay change and tab switch calls it, and so do Esc, a press on the stage, Enter in
+    // a single-line field (title, entry text, new list) and the ✕ buttons that remove a row.
     function focus-shortcuts() {
         shortcut-scope.focus();
     }
@@ -239,6 +252,15 @@ export component MainWindow inherits Window {
     shortcut-scope := FocusScope {
         width: 100%;
         height: 100%;
+        // Runs before the focused item, so Ctrl/Cmd+Enter draws from a text field too instead of
+        // confirming it. Not while a modal is open: the result, Lists, Preferences or About.
+        capture-key-pressed(ev) => {
+            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.Return && !root.result-open && !root.lists-open && !root.settings-open && !root.about-open) {
+                root.spin-or-stop();
+                return accept;
+            }
+            return reject;
+        }
         key-pressed(ev) => {
             if (ev.text == Key.F12) {
                 root.toggle-debug-overlay();
@@ -280,9 +302,8 @@ export component MainWindow inherits Window {
                     root.settings-open = false;
                     return accept;
                 }
-            }
-            if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == Key.Return && !root.lists-open && !root.settings-open && !root.about-open) {
-                root.spin-or-stop();
+                // No overlay open: Esc leaves the text field that has the keyboard.
+                root.focus-shortcuts();
                 return accept;
             }
             if ((ev.modifiers.control || ev.modifiers.meta) && ev.text == ",") {
@@ -426,6 +447,8 @@ export component MainWindow inherits Window {
                         height: 100%;
                         pointer-event(ev) => {
                             if (ev.kind == PointerEventKind.down) {
+                                // The press takes no focus by itself: a field would keep the keyboard.
+                                root.focus-shortcuts();
                                 root.stage-pointer-down(self.mouse-x / 1phx, self.mouse-y / 1phx);
                             } else if (ev.kind == PointerEventKind.up) {
                                 root.stage-pointer-up(self.mouse-x / 1phx, self.mouse-y / 1phx);
@@ -544,7 +567,10 @@ export component MainWindow inherits Window {
                                 title-edit := LineEdit {
                                     horizontal-stretch: 1;
                                     text: root.list-title;
-                                    accepted(val) => { root.commit-list-title(val); }
+                                    accepted(val) => {
+                                        root.commit-list-title(val);
+                                        root.focus-shortcuts();
+                                    }
                                 }
                             }
 
@@ -632,11 +658,14 @@ export component MainWindow inherits Window {
                                             checked: row.enabled;
                                             toggled => { root.toggle-entry-enabled(idx); }
                                         }
-                                        LineEdit {
+                                        entry-text-edit := LineEdit {
                                             horizontal-stretch: 1;
                                             text: row.text;
                                             font-size: 13px;
-                                            accepted(t) => { root.set-entry-text(idx, t); }
+                                            accepted(t) => {
+                                                root.set-entry-text(idx, t);
+                                                root.focus-shortcuts();
+                                            }
                                         }
                                         if row.count > 0: Text {
                                             text: "×" + row.count;
@@ -684,7 +713,14 @@ export component MainWindow inherits Window {
                                         Button {
                                             text: "✕";
                                             width: 26px;
-                                            clicked => { root.remove-entry(idx); }
+                                            // A Tab-focused ✕ goes with its row. A click never
+                                            // focuses a Button, so it leaves the focus alone.
+                                            clicked => {
+                                                root.remove-entry(idx);
+                                                if (self.has-focus) {
+                                                    root.focus-shortcuts();
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1035,13 +1071,14 @@ export component MainWindow inherits Window {
 
                     HorizontalLayout {
                         spacing: 8px;
-                        LineEdit {
+                        new-list-edit := LineEdit {
                             horizontal-stretch: 1;
                             text <=> root.new-list-title;
                             placeholder-text: @tr("New list name…");
                             accepted(t) => {
                                 root.create-list(t);
                                 root.new-list-title = "";
+                                root.focus-shortcuts();
                             }
                         }
                         Button {
@@ -1082,7 +1119,12 @@ export component MainWindow inherits Window {
                                 Button {
                                     text: "✕";
                                     width: 34px;
-                                    clicked => { root.delete-list(item.id); }
+                                    // A Tab-focused ✕ goes with its row. With the lists open no
+                                    // key draws, so a click may hand the keyboard back too.
+                                    clicked => {
+                                        root.delete-list(item.id);
+                                        root.focus-shortcuts();
+                                    }
                                 }
                             }
                         }

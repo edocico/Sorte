@@ -10,14 +10,14 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use i_slint_backend_testing::{ElementHandle, TestingBackend, TestingBackendOptions};
-use slint::platform::{Clipboard, Key, Platform, PlatformError, WindowAdapter, WindowEvent};
+use slint::platform::{Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::private_unstable_api::re_exports::ColorScheme;
-use slint::{Color, ComponentHandle, LogicalSize, Model, SharedString};
+use slint::{Color, ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel};
 use tempfile::TempDir;
 
 use crate::controller::AppController;
 use crate::locale::UiLanguage;
-use crate::slint_ui::{MainWindow, Tokens};
+use crate::slint_ui::{EntryRow, MainWindow, Tokens};
 use crate::{sync_ui, test_support, wire_callbacks};
 
 thread_local! {
@@ -103,6 +103,24 @@ fn press(ui: &MainWindow, text: impl Into<SharedString>) {
     ui.window().dispatch_event(WindowEvent::KeyReleased { text });
 }
 
+/// Presses and releases `text` while `modifier` is held down, as a shortcut is typed.
+fn press_with(ui: &MainWindow, modifier: Key, text: impl Into<SharedString>) {
+    let modifier = SharedString::from(modifier);
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: modifier.clone() });
+    press(ui, text);
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text: modifier });
+}
+
+/// Clicks the centre of the element with the id `id` in `main.slint` with the left button,
+/// after settling, so that the items inside `if` and `for` exist.
+fn click(ui: &MainWindow, id: &str) {
+    settle();
+    ElementHandle::find_by_element_id(ui, &format!("MainWindow::{id}"))
+        .next()
+        .unwrap_or_else(|| panic!("no element with the id {id}"))
+        .mock_single_click(PointerEventButton::Left);
+}
+
 /// A call counter and a callback that bumps it. The callback holds only the counter: a spy that
 /// held the window would form a cycle and leak it.
 fn counter() -> (Rc<Cell<u32>>, impl Fn() + 'static) {
@@ -159,6 +177,221 @@ fn f12_toggles_the_debug_overlay_at_startup() {
     ui.on_toggle_debug_overlay(spy);
     press(&ui, Key::F12);
     assert_eq!(count.get(), 1);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn result_overlay_takes_the_keyboard_and_gives_it_back() {
+    let ui = test_window();
+    let actions = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&actions);
+    ui.on_result_action(move |action| record.borrow_mut().push(action));
+    let (adds, add) = counter();
+    ui.on_add_entries(move |_| add());
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    click(&ui, "add-edit");
+    ui.set_result_open(true);
+    press(&ui, Key::Return);
+    assert_eq!(*actions.borrow(), [0], "Return applies the highlighted action, Done");
+    assert_eq!(adds.get(), 0, "the add field lost the keyboard when the result opened");
+
+    ui.set_result_open(false);
+    press(&ui, Key::Space);
+    assert_eq!(spins.get(), 1, "Space draws again once the result is closed");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn closing_the_lists_modal_gives_the_keyboard_back() {
+    let ui = test_window();
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    press_with(&ui, Key::Control, "n");
+    assert!(ui.get_lists_open(), "Ctrl+N opens the lists");
+    click(&ui, "new-list-edit");
+    press(&ui, Key::Escape);
+    assert!(!ui.get_lists_open(), "Esc closes the lists");
+    press(&ui, Key::Space);
+    assert_eq!(spins.get(), 1);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn switching_tabs_gives_the_keyboard_back() {
+    let ui = test_window();
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    click(&ui, "title-edit");
+    ui.set_active_tab(1);
+    press(&ui, Key::Space);
+    assert_eq!(spins.get(), 1);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn pressing_the_stage_gives_the_keyboard_back() {
+    let ui = test_window();
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    click(&ui, "add-edit");
+    click(&ui, "stage-touch");
+    press(&ui, Key::Space);
+    assert_eq!(spins.get(), 1);
+    assert_eq!(ui.get_new_entry_text(), "");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn escape_leaves_a_text_field() {
+    let ui = test_window();
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    click(&ui, "add-edit");
+    press(&ui, Key::Escape);
+    press(&ui, Key::Space);
+    assert_eq!(spins.get(), 1);
+    assert_eq!(ui.get_new_entry_text(), "");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn enter_in_the_title_gives_the_keyboard_back() {
+    let ui = test_window();
+    // Start empty: a click places the caret (here after the default title) instead of selecting
+    // the text as Tab focus does, and the commit should get just what was typed.
+    ui.set_list_title("".into());
+    let titles = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&titles);
+    ui.on_commit_list_title(move |title| record.borrow_mut().push(title));
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    click(&ui, "title-edit");
+    press(&ui, "A");
+    press(&ui, Key::Return);
+    assert_eq!(*titles.borrow(), ["A"]);
+    press(&ui, Key::Space);
+    assert_eq!(spins.get(), 1);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn enter_in_an_entry_row_gives_the_keyboard_back() {
+    let ui = test_window();
+    ui.set_entries(ModelRc::new(VecModel::from(vec![EntryRow { text: "Pizza".into(), ..Default::default() }])));
+    ui.show().expect("show MainWindow");
+    // The spy takes any arguments: the test is about where the keyboard goes, not the edit.
+    let (edits, edit) = counter();
+    ui.on_set_entry_text(move |_, _| edit());
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    click(&ui, "entry-text-edit");
+    press(&ui, "x");
+    press(&ui, Key::Return);
+    assert_eq!(edits.get(), 1);
+    press(&ui, Key::Space);
+    assert_eq!(spins.get(), 1);
+    ui.hide().expect("hide MainWindow");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn enter_in_the_new_list_field_gives_the_keyboard_back() {
+    let ui = test_window();
+    let names = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&names);
+    ui.on_create_list(move |name| record.borrow_mut().push(name));
+
+    press_with(&ui, Key::Control, "n");
+    click(&ui, "new-list-edit");
+    press(&ui, "A");
+    press(&ui, Key::Return);
+    assert_eq!(*names.borrow(), ["A"]);
+    // The lists stay open after a create, and Space draws nothing behind them: a key that the
+    // field would type shows where the keyboard went.
+    press(&ui, "B");
+    assert_eq!(ui.get_new_list_title(), "", "the new-list field kept the keyboard");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn ctrl_enter_draws_from_a_text_field() {
+    let ui = test_window();
+    let (adds, add) = counter();
+    ui.on_add_entries(move |_| add());
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    click(&ui, "add-edit");
+    press(&ui, "x");
+    press_with(&ui, Key::Control, Key::Return);
+    assert_eq!(spins.get(), 1);
+    assert_eq!(adds.get(), 0, "the field never sees the Return");
+    assert_eq!(ui.get_new_entry_text(), "x");
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn space_types_in_text_fields() {
+    let ui = test_window();
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    click(&ui, "add-edit");
+    press(&ui, Key::Space);
+    assert_eq!(ui.get_new_entry_text(), " ");
+    assert_eq!(spins.get(), 0);
+}
+
+/// Opens or closes one overlay through its property, as Rust and the Slint handlers do.
+type SetOpen = fn(&MainWindow, bool);
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn every_overlay_takes_the_keyboard_from_a_field() {
+    let ui = test_window();
+    let overlays: [(&str, SetOpen); 5] = [
+        ("result", MainWindow::set_result_open),
+        ("lists", MainWindow::set_lists_open),
+        ("preferences", MainWindow::set_settings_open),
+        ("about", MainWindow::set_about_open),
+        ("menu", MainWindow::set_menu_open),
+    ];
+    for (name, set_open) in overlays {
+        click(&ui, "add-edit");
+        set_open(&ui, true);
+        press(&ui, "x");
+        assert_eq!(ui.get_new_entry_text(), "", "the {name} overlay left the keyboard in the add field");
+        set_open(&ui, false);
+    }
+}
+
+#[test]
+fn ctrl_enter_never_draws_behind_a_modal() {
+    let ui = test_window();
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+    let modals: [SetOpen; 4] = [
+        MainWindow::set_result_open,
+        MainWindow::set_lists_open,
+        MainWindow::set_settings_open,
+        MainWindow::set_about_open,
+    ];
+    for set_open in modals {
+        set_open(&ui, true);
+        press_with(&ui, Key::Control, Key::Return);
+        set_open(&ui, false);
+    }
+    assert_eq!(spins.get(), 0);
+    press_with(&ui, Key::Control, Key::Return);
+    assert_eq!(spins.get(), 1, "Ctrl+Enter draws once the modals are closed");
 }
 
 #[test]
