@@ -21,6 +21,7 @@ use sorte_store::{AppSettings, AutosaveWorker, Language, ListSummary, Store, Sto
 
 use crate::locale::{UiLanguage, resolve_language};
 use crate::registry::PickerRegistry;
+use crate::undo::UndoHistory;
 
 const STARTER_ITEMS: [&str; 6] = ["Pizza", "Sushi", "Pasta", "Hamburger", "Insalata", "Ramen"];
 
@@ -88,8 +89,7 @@ pub struct AppController {
     os_language: UiLanguage,
     summaries: Vec<ListSummary>,
     doc: ListDoc,
-    undo_stack: Vec<Edit>,
-    redo_stack: Vec<Edit>,
+    history: UndoHistory,
 
     registry: PickerRegistry,
     picker: Box<dyn Picker>,
@@ -160,8 +160,7 @@ impl AppController {
             os_language: UiLanguage::En,
             summaries,
             doc,
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
+            history: UndoHistory::default(),
             registry,
             picker,
             assets,
@@ -211,12 +210,12 @@ impl AppController {
 
     /// Returns `true` if `undo()` can be invoked.
     pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
+        self.history.can_undo()
     }
 
     /// Returns `true` if `redo()` can be invoked.
     pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
+        self.history.can_redo()
     }
 
     /// Returns the pending drawn result awaiting confirmation in the overlay, if any.
@@ -401,8 +400,7 @@ impl AppController {
         }
         match edit.apply(&mut self.doc) {
             Ok(inverse) => {
-                self.undo_stack.push(inverse);
-                self.redo_stack.clear();
+                self.history.record(inverse);
                 self.sync_picker_instance();
                 self.invalidate_scene_and_save();
                 true
@@ -416,12 +414,12 @@ impl AppController {
         if self.is_spinning() {
             return false;
         }
-        let Some(edit) = self.undo_stack.pop() else {
+        let Some(edit) = self.history.take_undo() else {
             return false;
         };
         match edit.apply(&mut self.doc) {
             Ok(redo_edit) => {
-                self.redo_stack.push(redo_edit);
+                self.history.push_redo(redo_edit);
                 self.sync_picker_instance();
                 self.invalidate_scene_and_save();
                 true
@@ -435,12 +433,12 @@ impl AppController {
         if self.is_spinning() {
             return false;
         }
-        let Some(edit) = self.redo_stack.pop() else {
+        let Some(edit) = self.history.take_redo() else {
             return false;
         };
         match edit.apply(&mut self.doc) {
             Ok(undo_edit) => {
-                self.undo_stack.push(undo_edit);
+                self.history.push_undo(undo_edit);
                 self.sync_picker_instance();
                 self.invalidate_scene_and_save();
                 true
@@ -674,8 +672,7 @@ impl AppController {
         let picker_id = self.doc.picker.clone();
         if let Ok(undo_opt) = apply_result(&mut self.doc, &pending.outcome, action, &picker_id, Utc::now()) {
             if let Some(undo_edit) = undo_opt {
-                self.undo_stack.push(undo_edit);
-                self.redo_stack.clear();
+                self.history.record(undo_edit);
                 self.prepared = false;
                 self.scene_dirty = true;
             }
@@ -987,8 +984,7 @@ impl AppController {
 
     fn set_active_doc(&mut self, doc: ListDoc, now: Instant) {
         self.doc = doc;
-        self.undo_stack.clear();
-        self.redo_stack.clear();
+        self.history.clear();
         self.pending_result = None;
         self.hover_label = None;
         self.rest = 0.0;
@@ -1347,5 +1343,19 @@ mod tests {
 
         ctrl.create_new_list("A\nB".into(), now).expect("create_new_list");
         assert_eq!(ctrl.doc().title, "A B");
+    }
+
+    #[test]
+    fn undo_keeps_the_newest_100_steps() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        for i in 1..=101 {
+            assert!(ctrl.set_title(format!("t{i}")));
+        }
+        for _ in 0..crate::undo::UNDO_LIMIT {
+            assert!(ctrl.undo());
+        }
+        assert!(!ctrl.undo());
+        assert_eq!(ctrl.doc().title, "t1");
+        assert!(!ctrl.can_undo());
     }
 }

@@ -11,6 +11,7 @@ mod registry;
 mod test_support;
 #[cfg(test)]
 mod ui_tests;
+mod undo;
 
 use std::cell::RefCell;
 use std::env;
