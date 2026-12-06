@@ -1035,3 +1035,44 @@ fn a_notice_with_a_long_path_stays_inside_the_stage() {
     assert_eq!(spins.get(), before_space + 1, "dismissing a notice must restore shortcut focus");
     ui.hide().expect("hide MainWindow");
 }
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn the_banner_names_the_minimum_in_both_languages() {
+    let w = wired_window();
+    let hide_ids: Vec<SharedString> =
+        w.ctrl.borrow().doc().entries[1..6].iter().map(|e| e.id.to_string().into()).collect();
+    for id in hide_ids {
+        w.ui.invoke_toggle_entry_enabled(id);
+    }
+    settle();
+
+    let row = w.ui.get_notices().row_data(0).expect("spin-block notice row");
+    assert_eq!(row.kind, NoticeKind::TooFewEntries);
+    assert_eq!(row.count, 2);
+    assert_eq!(row.id, 0);
+    assert!(!row.dismissible);
+    assert_eq!(ElementHandle::find_by_accessible_label(&w.ui, "At least 2 active entries required").count(), 1);
+
+    w.ui.invoke_set_pref_lang(1);
+    settle();
+    assert_eq!(ElementHandle::find_by_accessible_label(&w.ui, "Servono almeno 2 voci attive").count(), 1);
+
+    w.ui.set_notices(ModelRc::new(VecModel::from(vec![NoticeRow {
+        id: 0,
+        kind: NoticeKind::TooFewEntries,
+        count: 1,
+        path: SharedString::default(),
+        subject: SharedString::default(),
+        reason: IoReason::Other,
+        dismissible: false,
+    }])));
+    settle();
+    assert_eq!(ElementHandle::find_by_accessible_label(&w.ui, "Serve almeno 1 voce attiva").count(), 1);
+
+    w.ui.invoke_show_all_entries();
+    settle();
+    for text in ["At least 2 active entries required", "Servono almeno 2 voci attive", "Serve almeno 1 voce attiva"] {
+        assert_eq!(ElementHandle::find_by_accessible_label(&w.ui, text).count(), 0, "{text:?} should clear");
+    }
+}

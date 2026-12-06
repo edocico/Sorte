@@ -42,12 +42,19 @@ pub struct PendingResult {
 
 /// Reason the active picker cannot currently spin the active list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum SpinBlock {
     /// Fewer visible entries than the picker's minimum.
-    TooFewEntries { visible: usize, min: usize },
+    TooFewEntries {
+        #[allow(dead_code)]
+        visible: usize,
+        min: usize,
+    },
     /// More visible entries than the picker's maximum.
-    TooManyEntries { visible: usize, max: usize },
+    TooManyEntries {
+        #[allow(dead_code)]
+        visible: usize,
+        max: usize,
+    },
     /// The picker rejected the list for another reason.
     PickerRefused,
 }

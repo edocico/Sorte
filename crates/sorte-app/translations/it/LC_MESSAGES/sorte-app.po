@@ -45,9 +45,6 @@ msgstr "Preferenze (Ctrl+,)"
 msgid "About Sorte"
 msgstr "Informazioni su Sorte"
 
-msgid "At least 2 active entries required"
-msgstr "Servono almeno 2 voci attive"
-
 msgid "Entries"
 msgstr "Voci"
 

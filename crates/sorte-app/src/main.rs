@@ -39,7 +39,7 @@ use sorte_pickers::{PointerEvent, PointerPhase, Viewport};
 use sorte_stage::{CpuStage, GpuConfig, StageConfig, VelloStage, init_gpu};
 use sorte_store::{IoChannel, Language, Store, ThemeMode};
 
-use crate::controller::{AppController, ControllerInit, PickerFieldKind};
+use crate::controller::{AppController, ControllerInit, PickerFieldKind, SpinBlock};
 use crate::fonts::bundled_assets;
 use crate::locale::UiLanguage;
 use crate::notices::{Notice, Reason, Warning};
@@ -1042,7 +1042,9 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
     ui.set_is_spinning(ctrl.is_spinning());
     ui.set_can_undo(ctrl.can_undo());
     ui.set_can_redo(ctrl.can_redo());
-    let notice_rows: Vec<NoticeRow> = ctrl.notices().iter().map(notice_row).collect();
+    let mut notice_rows: Vec<NoticeRow> =
+        if ctrl.is_spinning() { Vec::new() } else { spin_block_row(ctrl.spin_block()).into_iter().collect() };
+    notice_rows.extend(ctrl.notices().iter().map(notice_row));
     if let Some(model) = models::sync_model(&ui.get_notices(), notice_rows, |a, b| a == b) {
         ui.set_notices(model);
     }
@@ -1272,6 +1274,27 @@ fn io_reason(reason: Reason) -> IoReason {
     }
 }
 
+fn spin_block_row(block: Option<SpinBlock>) -> Option<NoticeRow> {
+    let base = NoticeRow {
+        id: 0,
+        kind: NoticeKind::TooFewEntries,
+        count: 0,
+        path: SharedString::default(),
+        subject: SharedString::default(),
+        reason: IoReason::Other,
+        dismissible: false,
+    };
+    match block? {
+        SpinBlock::TooFewEntries { min, .. } => {
+            Some(NoticeRow { kind: NoticeKind::TooFewEntries, count: count_i32(min), ..base })
+        }
+        SpinBlock::TooManyEntries { max, .. } => {
+            Some(NoticeRow { kind: NoticeKind::TooManyEntries, count: count_i32(max), ..base })
+        }
+        SpinBlock::PickerRefused => Some(NoticeRow { kind: NoticeKind::PickerRefused, ..base }),
+    }
+}
+
 fn notice_row(notice: &Notice) -> NoticeRow {
     let base = NoticeRow {
         id: notice.id as i32,
@@ -1341,6 +1364,29 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    #[test]
+    fn spin_block_row_maps_each_kind() {
+        assert_eq!(spin_block_row(None), None);
+
+        let few = spin_block_row(Some(SpinBlock::TooFewEntries { visible: 1, min: 2 })).unwrap();
+        assert_eq!(few.id, 0);
+        assert!(!few.dismissible);
+        assert_eq!(few.kind, NoticeKind::TooFewEntries);
+        assert_eq!(few.count, 2);
+
+        let many = spin_block_row(Some(SpinBlock::TooManyEntries { visible: 1001, max: 1000 })).unwrap();
+        assert_eq!(many.id, 0);
+        assert!(!many.dismissible);
+        assert_eq!(many.kind, NoticeKind::TooManyEntries);
+        assert_eq!(many.count, 1000);
+
+        let refused = spin_block_row(Some(SpinBlock::PickerRefused)).unwrap();
+        assert_eq!(refused.id, 0);
+        assert!(!refused.dismissible);
+        assert_eq!(refused.kind, NoticeKind::PickerRefused);
+        assert_eq!(refused.count, 0);
+    }
 
     #[test]
     fn notice_rows_carry_kind_count_and_id() {

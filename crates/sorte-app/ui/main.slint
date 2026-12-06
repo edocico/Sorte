@@ -637,24 +637,6 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if !root.can-spin && !root.is-spinning: Rectangle {
-                        width: 300px;
-                        height: 44px;
-                        x: (parent.width - self.width) / 2;
-                        y: parent.height - 64px;
-                        border-radius: Tokens.radius-md;
-                        background: #14171ee0;
-                        border-width: 1px;
-                        border-color: #e6513c;
-                        Text {
-                            text: @tr("At least 2 active entries required");
-                            color: #ffd5cf;
-                            font-size: 13px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
-                        }
-                    }
-
                     if root.notices.length > 0: notice-stack := VerticalLayout {
                         width: min(parent.width - 32px, 480px);
                         x: parent.width - self.width - 16px;
