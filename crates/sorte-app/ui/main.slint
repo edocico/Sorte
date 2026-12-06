@@ -64,8 +64,15 @@ export struct SchemaFieldRow {
 
 /// Design tokens for colours, radii, and synchronized motion timing (CLAUDE.md § UI).
 export global Tokens {
-    in-out property <bool> is-dark: true;
+    // 0 System, 1 Light, 2 Dark (the pref-theme indices); written only by apply-appearance.
+    in-out property <int> theme-mode: 0;
     in-out property <bool> reduce-motion: false;
+
+    // Fluent's palette: with System it follows the OS scheme, live (#1C1C1C or #FAFAFA).
+    out property <bool> palette-dark: Palette.background.to-hsv().value < 0.5;
+    out property <bool> is-dark: theme-mode == 2 || (theme-mode == 0 && palette-dark);
+    // The scene's background, which the controller mirrors through stage-bg-changed.
+    out property <color> stage-bg: is-dark ? #1e1f24 : #f3f5f8;
 
     out property <length> radius-sm: 6px;
     out property <length> radius-md: 8px;
@@ -99,7 +106,13 @@ export component MainWindow inherits Window {
 
     // Stage output & dimensions in physical pixels
     in property <image> stage-image;
-    in property <color> stage-bg: #1e1f24;
+    out property <color> stage-bg: Tokens.stage-bg;
+    // Reports every later stage colour (an OS scheme switch under System, a forced theme),
+    // never the one the window starts with.
+    callback stage-bg-changed(color);
+    changed stage-bg => {
+        root.stage-bg-changed(self.stage-bg);
+    }
     out property <int> scene-px-w: max(1, round(stage-area.width / 1phx));
     out property <int> scene-px-h: max(1, round(stage-area.height / 1phx));
 
@@ -148,10 +161,25 @@ export component MainWindow inherits Window {
     in-out property <bool> pref-reduce-motion: false;
     in-out property <int> pref-trim-ms: 0;
 
-    public function apply-appearance(dark: bool, reduce-motion: bool) {
-        Tokens.is-dark = dark;
+    // Whether apply-appearance has assigned Palette.color-scheme, which ends its binding to the
+    // OS scheme.
+    private property <bool> palette-forced: false;
+
+    // theme-mode: 0 System, 1 Light, 2 Dark. System leaves Palette.color-scheme alone until a
+    // forced theme has replaced its OS binding (AboutSlint reads it); after that, unknown makes
+    // the Fluent palette follow the OS again.
+    public function apply-appearance(theme-mode: int, reduce-motion: bool) {
+        Tokens.theme-mode = theme-mode;
         Tokens.reduce-motion = reduce-motion;
-        Palette.color-scheme = dark ? ColorScheme.dark : ColorScheme.light;
+        if (theme-mode == 1) {
+            Palette.color-scheme = ColorScheme.light;
+            root.palette-forced = true;
+        } else if (theme-mode == 2) {
+            Palette.color-scheme = ColorScheme.dark;
+            root.palette-forced = true;
+        } else if (root.palette-forced) {
+            Palette.color-scheme = ColorScheme.unknown;
+        }
     }
 
     // Callbacks

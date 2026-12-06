@@ -103,6 +103,8 @@ pub struct AppController {
     prepared: bool,
     prepare_error: Option<PickerError>,
     scene_dirty: bool,
+    /// The scene's background, as the UI's theme reports it (`set_stage_bg`).
+    stage_bg: Color,
     show_debug_overlay: bool,
     dropped_frames: u32,
     hover_label: Option<String>,
@@ -171,6 +173,8 @@ impl AppController {
             prepared: false,
             prepare_error: None,
             scene_dirty: true,
+            // The dark stage, until the UI reports its colour.
+            stage_bg: Color::from_rgba8(0x1E, 0x1F, 0x24, 0xFF),
             show_debug_overlay: false,
             dropped_frames: 0,
             hover_label: None,
@@ -819,13 +823,17 @@ impl AppController {
         }
     }
 
-    /// Returns whether the dark palette is active given theme preference and OS hint.
-    pub fn is_dark(&self, system_dark: bool) -> bool {
-        match self.app_settings.theme {
-            ThemeMode::System => system_dark,
-            ThemeMode::Light => false,
-            ThemeMode::Dark => true,
+    /// Sets the colour the scene is painted on, as the UI's theme reports it (`[r, g, b, a]`).
+    /// Returns whether it changed; a change marks the scene dirty.
+    pub fn set_stage_bg(&mut self, rgba: [u8; 4]) -> bool {
+        let [r, g, b, a] = rgba;
+        let color = Color::from_rgba8(r, g, b, a);
+        if color == self.stage_bg {
+            return false;
         }
+        self.stage_bg = color;
+        self.scene_dirty = true;
+        true
     }
 
     /// Sets the OS's language, which the "System" language preference follows. It is English
@@ -848,7 +856,6 @@ impl AppController {
         viewport: Viewport,
         backend_label: &'static str,
         blur_enabled: bool,
-        system_dark: bool,
     ) -> (Frame, bool) {
         let vp_changed = self.last_viewport != Some(viewport);
         if vp_changed {
@@ -859,13 +866,9 @@ impl AppController {
 
         self.audio.poll_sync(now);
 
-        let bg = if self.is_dark(system_dark) {
-            Color::from_rgba8(0x1E, 0x1F, 0x24, 0xFF)
-        } else {
-            Color::from_rgba8(0xF3, 0xF5, 0xF8, 0xFF)
-        };
         let period = self.clock.period();
-        let mut frame = Frame::new(viewport.width.max(1), viewport.height.max(1), viewport.scale, bg, period);
+        let mut frame =
+            Frame::new(viewport.width.max(1), viewport.height.max(1), viewport.scale, self.stage_bg, period);
 
         let mut arrived_now = false;
         let mut clock_mode = self.clock.mode();
@@ -1066,14 +1069,14 @@ mod tests {
         ctrl.set_nominal_hz(60.0);
         assert!(ctrl.set_spin_duration(2));
 
-        let (_frame0, arrived0) = ctrl.step_frame(start, vp, "vello-cpu", false, true);
+        let (_frame0, arrived0) = ctrl.step_frame(start, vp, "vello-cpu", false);
         assert!(!arrived0);
 
         assert!(ctrl.start_spin(None, start));
         assert!(ctrl.is_spinning());
 
         let mut t = start + Duration::from_millis(16);
-        let (_, arrived) = ctrl.step_frame(t, vp, "vello-cpu", false, true);
+        let (_, arrived) = ctrl.step_frame(t, vp, "vello-cpu", false);
         assert!(!arrived);
 
         let target_before_stop = ctrl.active_spin.as_ref().unwrap().outcome.selected;
@@ -1082,7 +1085,7 @@ mod tests {
         let mut finished = false;
         for _ in 0..300 {
             t += Duration::from_millis(16);
-            let (_, arrived) = ctrl.step_frame(t, vp, "vello-cpu", false, true);
+            let (_, arrived) = ctrl.step_frame(t, vp, "vello-cpu", false);
             if arrived {
                 finished = true;
                 break;
@@ -1141,7 +1144,7 @@ mod tests {
         assert!(ctrl.set_picker_int("speed", 9));
         assert!(ctrl.set_picker_bool("idle_spin", true));
         let vp = Viewport { width: 800, height: 600, scale: 1.0 };
-        let _ = ctrl.step_frame(now, vp, "vello-cpu", false, true);
+        let _ = ctrl.step_frame(now, vp, "vello-cpu", false);
         assert!(ctrl.needs_animation());
 
         let fields_after = ctrl.picker_schema_fields();
@@ -1149,13 +1152,32 @@ mod tests {
         assert_eq!(fields_after[1].kind, PickerFieldKind::Bool(true));
 
         assert!(ctrl.undo());
-        let _ = ctrl.step_frame(now, vp, "vello-cpu", false, true);
+        let _ = ctrl.step_frame(now, vp, "vello-cpu", false);
         assert!(!ctrl.needs_animation());
         assert!(ctrl.undo());
         assert_eq!(ctrl.picker_schema_fields()[0].kind, PickerFieldKind::Int { value: 5, min: 1, max: 10 });
 
         assert!(!ctrl.select_picker_by_index(0, now)); // already active
         assert!(!ctrl.select_picker_by_index(4, now)); // no picker #5
+    }
+
+    #[test]
+    fn scene_paints_the_stage_colour_the_ui_reports() {
+        let (_dir, mut ctrl, now) = test_controller();
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        let dark = Color::from_rgba8(0x1E, 0x1F, 0x24, 0xFF);
+        let light = Color::from_rgba8(0xF3, 0xF5, 0xF8, 0xFF);
+
+        let (frame, _) = ctrl.step_frame(now, vp, "vello-cpu", false);
+        assert_eq!(frame.background.to_rgba8(), dark.to_rgba8(), "dark until the UI reports a colour");
+
+        assert!(ctrl.set_stage_bg([0xF3, 0xF5, 0xF8, 0xFF]));
+        assert!(ctrl.is_scene_dirty(), "a new stage colour repaints the scene");
+        let (frame, _) = ctrl.step_frame(now, vp, "vello-cpu", false);
+        assert_eq!(frame.background.to_rgba8(), light.to_rgba8());
+
+        assert!(!ctrl.set_stage_bg([0xF3, 0xF5, 0xF8, 0xFF]), "the same colour changes nothing");
+        assert!(!ctrl.is_scene_dirty());
     }
 
     #[test]

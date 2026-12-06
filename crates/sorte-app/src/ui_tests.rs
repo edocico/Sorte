@@ -11,12 +11,13 @@ use std::time::Duration;
 
 use i_slint_backend_testing::{ElementHandle, TestingBackend, TestingBackendOptions};
 use slint::platform::{Clipboard, Key, Platform, PlatformError, WindowAdapter, WindowEvent};
-use slint::{ComponentHandle, LogicalSize, Model, SharedString};
+use slint::private_unstable_api::re_exports::ColorScheme;
+use slint::{Color, ComponentHandle, LogicalSize, Model, SharedString};
 use tempfile::TempDir;
 
 use crate::controller::AppController;
 use crate::locale::UiLanguage;
-use crate::slint_ui::MainWindow;
+use crate::slint_ui::{MainWindow, Tokens};
 use crate::{sync_ui, test_support, wire_callbacks};
 
 thread_local! {
@@ -78,6 +79,21 @@ fn test_window() -> MainWindow {
     let ui = MainWindow::new().expect("create MainWindow");
     ui.window().set_size(LogicalSize::new(1280., 800.));
     ui
+}
+
+/// Makes the OS report a dark or a light colour scheme, as Slint's backends do when it
+/// changes (winit's theme event on Windows and macOS, the XDG portal on Linux). Slint has no
+/// public setter: this is its private API, which moves with the Slint pin.
+fn set_os_scheme(dark: bool) {
+    ensure_platform();
+    let scheme = if dark { ColorScheme::Dark } else { ColorScheme::Light };
+    slint::private_unstable_api::ensure_context().expect("Slint context").set_color_scheme(scheme);
+}
+
+/// Runs what an event-loop iteration runs before it draws, without advancing mock time: the due
+/// timers, the change handlers and the pending items inside `if` and `for`.
+fn settle() {
+    i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
 }
 
 /// Presses and releases one key, as the keyboard does.
@@ -168,4 +184,50 @@ fn the_window_text_follows_the_ui_language() {
 
     h.ui.invoke_set_pref_lang(2); // English, as Preferences sets it
     assert_eq!((shown("Undo"), shown("Annulla")), (1, 0), "the preference overrides the OS");
+}
+
+/// The stage colours of the dark and the light theme (`Tokens.stage-bg`).
+const DARK_STAGE: Color = Color::from_rgb_u8(0x1e, 0x1f, 0x24);
+const LIGHT_STAGE: Color = Color::from_rgb_u8(0xf3, 0xf5, 0xf8);
+
+#[test]
+fn system_theme_follows_the_os_scheme_live() {
+    // Dark before the window exists: stage-bg-changed never reports the colour a window
+    // starts with.
+    set_os_scheme(true);
+    let ui = test_window();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&seen);
+    ui.on_stage_bg_changed(move |color| record.borrow_mut().push(color));
+    let is_dark = || ui.global::<Tokens>().get_is_dark();
+
+    ui.invoke_apply_appearance(0, false); // System, as sync_ui applies it at startup
+    assert!(is_dark(), "System starts with the OS scheme");
+    assert_eq!(ui.get_stage_bg(), DARK_STAGE);
+
+    set_os_scheme(false);
+    settle();
+    assert!(!is_dark(), "System follows the OS to light");
+    assert_eq!(ui.get_stage_bg(), LIGHT_STAGE);
+    assert_eq!(*seen.borrow(), [LIGHT_STAGE]);
+
+    ui.invoke_apply_appearance(2, false); // Dark
+    settle();
+    assert!(is_dark(), "Dark holds on a light OS");
+    assert_eq!(*seen.borrow(), [LIGHT_STAGE, DARK_STAGE]);
+
+    ui.invoke_apply_appearance(0, false); // System again
+    settle();
+    assert!(!is_dark(), "System follows the OS again after Dark");
+    assert_eq!(*seen.borrow(), [LIGHT_STAGE, DARK_STAGE, LIGHT_STAGE]);
+
+    set_os_scheme(true);
+    settle();
+    assert!(is_dark(), "System still follows the OS live after a forced theme");
+    assert_eq!(*seen.borrow(), [LIGHT_STAGE, DARK_STAGE, LIGHT_STAGE, DARK_STAGE]);
+
+    ui.invoke_apply_appearance(1, false); // Light
+    settle();
+    assert!(!is_dark(), "Light holds on a dark OS");
+    assert_eq!(*seen.borrow(), [LIGHT_STAGE, DARK_STAGE, LIGHT_STAGE, DARK_STAGE, LIGHT_STAGE]);
 }

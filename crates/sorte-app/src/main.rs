@@ -188,6 +188,8 @@ fn run() -> anyhow::Result<()> {
     }
     ui.set_backend_badge(backend_badge.into());
     sync_ui(&ui, &ctrl.borrow());
+    // stage-bg-changed never reports the colour the window starts with.
+    ctrl.borrow_mut().set_stage_bg(color_rgba(ui.get_stage_bg()));
 
     wire_callbacks(&ui, &ctrl, gpu_active);
 
@@ -267,7 +269,7 @@ fn setup_winit_gpu_loop(
         let vp = Viewport { width: w, height: h, scale };
 
         if c.needs_render(vp) {
-            let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true, system_dark_hint());
+            let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true);
             match stage.render_frame(&frame) {
                 Ok(out) => {
                     if let Ok(img) = slint::Image::try_from(out.texture) {
@@ -325,7 +327,7 @@ fn setup_gpu_notifier(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>) -> any
                 if !c.needs_render(vp) {
                     return;
                 }
-                let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true, system_dark_hint());
+                let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true);
                 match s.render_frame(&frame) {
                     Ok(out) => {
                         if let Ok(img) = slint::Image::try_from(out.texture) {
@@ -374,7 +376,7 @@ fn setup_cpu_timer(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>) -> Timer 
         if !c.needs_render(vp) {
             return;
         }
-        let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-cpu", false, system_dark_hint());
+        let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-cpu", false);
 
         let mut next_slot = slot.borrow_mut();
         *next_slot ^= 1;
@@ -401,6 +403,19 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
             win.window().request_redraw();
         }
     };
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        // The OS switched scheme under System, or a theme was applied: every frame driver
+        // (the winit hook, the macOS notifier, the CPU timer) repaints a dirty scene.
+        ui.on_stage_bg_changed(move |color| {
+            let Some(win) = weak.upgrade() else { return };
+            if c.borrow_mut().set_stage_bg(color_rgba(color)) {
+                request_draw(&win);
+            }
+        });
+    }
 
     {
         let weak = ui.as_weak();
@@ -841,6 +856,8 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
             let mut ctrl = c.borrow_mut();
             ctrl.set_pref_theme(theme);
             sync_ui(&win, &ctrl);
+            // The new stage colour now: stage-bg-changed would bring it one frame late.
+            ctrl.set_stage_bg(color_rgba(win.get_stage_bg()));
             request_draw(&win);
         });
     }
@@ -925,18 +942,14 @@ fn handle_stage_pointer(
 }
 
 fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
-    let dark = ctrl.is_dark(system_dark_hint());
+    let prefs = ctrl.app_settings();
     // Every sync selects the bundle, rather than trusting Slint's startup choice, which reads
     // only the first OS locale. Selecting the language already shown changes nothing.
     let lang = ctrl.ui_language();
     let _ = slint::select_bundled_translation(lang.bundle_name());
     let en = lang == UiLanguage::En;
-    ui.invoke_apply_appearance(dark, ctrl.app_settings().reduce_motion);
-    ui.set_stage_bg(if dark {
-        slint::Color::from_rgb_u8(0x1E, 0x1F, 0x24)
-    } else {
-        slint::Color::from_rgb_u8(0xF3, 0xF5, 0xF8)
-    });
+    // Slint resolves System against the OS scheme, and follows it live.
+    ui.invoke_apply_appearance(theme_index(prefs.theme), prefs.reduce_motion);
 
     let doc = ctrl.doc();
     ui.set_list_title(SharedString::from(doc.title.as_str()));
@@ -1119,12 +1132,7 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
         .collect();
     ui.set_lists(ModelRc::new(VecModel::from(list_rows)));
 
-    let prefs = ctrl.app_settings();
-    ui.set_pref_theme(match prefs.theme {
-        ThemeMode::System => 0,
-        ThemeMode::Light => 1,
-        ThemeMode::Dark => 2,
-    });
+    ui.set_pref_theme(theme_index(prefs.theme));
     ui.set_pref_lang(match prefs.language {
         Language::System => 0,
         Language::It => 1,
@@ -1135,6 +1143,16 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
     ui.set_pref_trim_ms(prefs.audio_trim_ms);
 }
 
-fn system_dark_hint() -> bool {
-    true
+/// The index of `theme` in Preferences and in `apply-appearance`: System 0, Light 1, Dark 2.
+fn theme_index(theme: ThemeMode) -> i32 {
+    match theme {
+        ThemeMode::System => 0,
+        ThemeMode::Light => 1,
+        ThemeMode::Dark => 2,
+    }
+}
+
+/// A Slint colour as `[r, g, b, a]`.
+fn color_rgba(c: slint::Color) -> [u8; 4] {
+    [c.red(), c.green(), c.blue(), c.alpha()]
 }
