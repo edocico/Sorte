@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use chrono::{DateTime, TimeZone, Utc};
 use sorte_audio::AudioController;
-use sorte_store::{AppPaths, Store};
+use sorte_store::{AppPaths, IoChannel, Store};
 use tempfile::TempDir;
 
 use crate::controller::{AppController, ControllerInit};
@@ -31,7 +31,7 @@ pub(crate) fn open_store(dir: &TempDir) -> Store {
 pub(crate) fn test_init(store: Store) -> ControllerInit {
     let startup = store.load_at_startup(fixed_now(), None);
     let assets = bundled_assets().expect("bundled assets");
-    ControllerInit { store, startup, audio: AudioController::silent(), assets }
+    ControllerInit { store, startup, audio: AudioController::silent(), assets, io: IoChannel::new(|| {}) }
 }
 
 /// A controller on `store`, with silent audio and the bundled fonts.

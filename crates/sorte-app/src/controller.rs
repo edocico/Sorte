@@ -2,6 +2,7 @@
 //! `sorte-pickers` (via `PickerRegistry`), `sorte-anim::FrameClock`, and `sorte-audio`.
 
 use std::borrow::Cow;
+use std::sync::mpsc;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -19,15 +20,14 @@ use sorte_pickers::{
 };
 use sorte_stage::{DebugStats, draw_debug_overlay};
 use sorte_store::{
-    AppSettings, AutosaveWorker, Language, ListSummaries, ListSummary, Store, StoreError, ThemeMode, WindowSize,
+    AppSettings, AutosaveWorker, IoChannel, IoOp, IoReport, Language, ListSummaries, ListSummary, SettingsIssue,
+    StartupReport, Store, StoreError, ThemeMode, WindowSize,
 };
 
 use crate::locale::{UiLanguage, resolve_language};
 use crate::notices::{Notice, Notices, Reason, Warning, startup_warnings};
 use crate::registry::PickerRegistry;
 use crate::undo::UndoHistory;
-use sorte_store::SettingsIssue;
-use sorte_store::StartupReport;
 
 const STARTER_ITEMS: [&str; 6] = ["Pizza", "Sushi", "Pasta", "Hamburger", "Insalata", "Ramen"];
 
@@ -103,12 +103,15 @@ pub struct ControllerInit {
     pub audio: sorte_audio::AudioController,
     /// Bundled font and picker assets.
     pub assets: Assets,
+    /// Cross-thread channel for background autosave failure/recovery reports.
+    pub io: IoChannel,
 }
 
 /// Controller owning application state, persistence, audio, and picker lifecycle.
 pub struct AppController {
     store: Store,
     autosave: AutosaveWorker,
+    io_reports: mpsc::Receiver<IoReport>,
     app_settings: AppSettings,
     persist_settings: bool,
     /// The OS's language, which the "System" language preference follows.
@@ -144,7 +147,7 @@ pub struct AppController {
 impl AppController {
     /// Builds the controller from startup recovery results, never failing on corrupt files or read-only storage.
     pub fn new(init: ControllerInit, now: Instant) -> Self {
-        let ControllerInit { store, startup, audio, assets } = init;
+        let ControllerInit { store, startup, audio, assets, io } = init;
         let mut app_settings = startup.settings.clone();
         let persist_settings = startup.settings_issue.as_ref().is_none_or(SettingsIssue::allows_saving);
 
@@ -153,7 +156,7 @@ impl AppController {
             notices.push(warning);
         }
 
-        let autosave = AutosaveWorker::new(store.clone());
+        let autosave = AutosaveWorker::with_reporter(store.clone(), io.reporter);
 
         let doc = if let Some(active_id) = app_settings.active_list_id
             && let Ok(loaded) = store.load_list(active_id)
@@ -179,6 +182,7 @@ impl AppController {
         let ctrl = Self {
             store,
             autosave,
+            io_reports: io.reports,
             app_settings,
             persist_settings,
             os_language: UiLanguage::En,
@@ -263,6 +267,39 @@ impl AppController {
     /// Dismisses the notice with `id`, returning whether one was removed.
     pub fn dismiss_notice(&mut self, id: u32) -> bool {
         self.notices.dismiss(id)
+    }
+
+    /// Drains pending background save failure/recovery reports into active notices.
+    pub fn drain_io_reports(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(report) = self.io_reports.try_recv() {
+            match report {
+                IoReport::Failed { op, kind, .. } => {
+                    let reason = Reason::from_failure(kind);
+                    let warning = match op {
+                        IoOp::SaveSettings => Warning::SettingsSaveFailed { reason },
+                        IoOp::SaveList(id) => {
+                            let title = if self.doc.id == id {
+                                self.doc.title.clone()
+                            } else if let Some(s) = self.summaries.get(id) {
+                                s.title.clone()
+                            } else {
+                                id.to_string()
+                            };
+                            Warning::ListSaveFailed { list: id, title, reason }
+                        }
+                    };
+                    self.notices.push(warning);
+                    changed = true;
+                }
+                IoReport::Recovered { op } => {
+                    if self.notices.resolve_save(op) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     /// Sets F12 debug overlay visibility and requests a redraw.
@@ -876,7 +913,7 @@ impl AppController {
         let mut doc = ListDoc::new(if clean.is_empty() { "Nuova lista" } else { clean });
         doc.entries.push(Entry::new("Opzione 1"));
         doc.entries.push(Entry::new("Opzione 2"));
-        self.store.save_list(&doc)?;
+        self.autosave.schedule_list(doc.clone());
         self.set_active_doc(doc, now);
         Ok(())
     }
@@ -893,7 +930,7 @@ impl AppController {
         copy.title = format!("{} (copia)", self.doc.title);
         copy.created_at = ts;
         copy.updated_at = ts;
-        self.store.save_list(&copy)?;
+        self.autosave.schedule_list(copy.clone());
         self.set_active_doc(copy, now);
         Ok(())
     }
@@ -904,7 +941,11 @@ impl AppController {
             return Ok(());
         }
         self.flush_storage()?;
-        self.store.delete_list(id)?;
+        if let Err(err) = self.store.delete_list(id) {
+            let title = self.summaries.get(id).map_or_else(|| id.to_string(), |s| s.title.clone());
+            self.notices.push(Warning::ListDeleteFailed { title, reason: Reason::from_failure(err.failure_kind()) });
+            return Err(err);
+        }
         self.summaries.remove(id);
 
         if self.doc.id == id {
@@ -914,7 +955,7 @@ impl AppController {
                 self.set_active_doc(next, now);
             } else {
                 let starter = starter_list();
-                self.store.save_list(&starter)?;
+                self.autosave.schedule_list(starter.clone());
                 self.set_active_doc(starter, now);
             }
         }
@@ -1762,5 +1803,122 @@ mod tests {
             crate::test_support::warnings(&ctrl).last(),
             Some(&Warning::OpenFailed { path: a_path, reason: Reason::Damaged })
         );
+    }
+
+    #[test]
+    fn failed_autosave_raises_a_notice_and_recovery_clears_it() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        ctrl.flush_storage().expect("settle startup");
+
+        let lists = ctrl.store.paths().lists_dir();
+        std::fs::remove_dir_all(&lists).expect("remove lists dir");
+        std::fs::write(&lists, b"not a folder").expect("block lists dir");
+
+        assert!(ctrl.add_entries_from_input("Tacos"));
+        assert!(ctrl.flush_storage().is_err());
+        assert!(ctrl.drain_io_reports());
+        assert!(crate::test_support::warnings(&ctrl).contains(&Warning::ListSaveFailed {
+            list: ctrl.doc().id,
+            title: "Pranzo".to_owned(),
+            reason: Reason::Other,
+        }));
+
+        std::fs::remove_file(&lists).expect("remove blocker file");
+        std::fs::create_dir_all(&lists).expect("recreate lists dir");
+        ctrl.flush_storage().expect("recovery flush");
+        assert!(ctrl.drain_io_reports());
+        assert!(ctrl.notices().is_empty());
+    }
+
+    #[test]
+    fn new_lists_are_saved_through_autosave_and_report_failures() {
+        let (_dir, mut ctrl, now) = test_controller();
+        ctrl.flush_storage().expect("settle startup");
+
+        let lists = ctrl.store.paths().lists_dir();
+        std::fs::remove_dir_all(&lists).expect("remove lists dir");
+        std::fs::write(&lists, b"not a folder").expect("block lists dir");
+
+        ctrl.create_new_list("B".into(), now).expect("create_new_list queues via autosave");
+        assert_eq!(ctrl.doc().title, "B");
+        assert!(ctrl.flush_storage().is_err());
+        assert!(ctrl.drain_io_reports());
+        assert!(crate::test_support::warnings(&ctrl).iter().any(|w| matches!(
+            w,
+            Warning::ListSaveFailed { title, .. } if title == "B"
+        )));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saves_keep_failing_while_the_user_keeps_editing() {
+        let (_dir, mut ctrl, now) = test_controller();
+        let a = ctrl.doc().id;
+        ctrl.create_new_list("B".into(), now).expect("create B");
+        ctrl.switch_list(a, now).expect("switch A");
+        ctrl.flush_storage().expect("flush initial lists");
+
+        let data_dir = ctrl.store.paths().data_dir().to_path_buf();
+        let lists_dir = ctrl.store.paths().lists_dir();
+        let mut lists_guard = Some(crate::test_support::PermissionsGuard::set_mode(&lists_dir, 0o555));
+        let mut data_guard = Some(crate::test_support::PermissionsGuard::set_mode(&data_dir, 0o555));
+        if crate::test_support::permissions_are_ignored(&data_dir) {
+            return;
+        }
+
+        assert!(ctrl.add_entries_from_input("Tacos"));
+        assert!(ctrl.add_entries_from_input("Paella"));
+        ctrl.set_pref_volume(0.5);
+
+        assert!(ctrl.flush_storage().is_err());
+        let b = ctrl.summaries().iter().find(|s| s.id != a).expect("list B summary").id;
+        assert!(ctrl.switch_list(b, now).is_err(), "refused switch while pending flush fails");
+        assert_eq!(ctrl.doc().id, a);
+        assert!(ctrl.doc().entries.iter().any(|e| e.text == "Tacos"));
+        assert!(ctrl.doc().entries.iter().any(|e| e.text == "Paella"));
+
+        assert!(ctrl.drain_io_reports());
+        let w = crate::test_support::warnings(&ctrl);
+        assert_eq!(w.len(), 2, "got warnings {w:?}");
+        assert!(w.contains(&Warning::ListSaveFailed {
+            list: a,
+            title: "Pranzo".to_owned(),
+            reason: Reason::PermissionDenied,
+        }));
+        assert!(w.contains(&Warning::SettingsSaveFailed { reason: Reason::PermissionDenied }));
+
+        drop(data_guard.take());
+        drop(lists_guard.take());
+        ctrl.flush_storage().expect("recovery flush");
+        assert!(ctrl.drain_io_reports());
+        assert!(ctrl.notices().is_empty());
+
+        let reloaded = ctrl.store.load_list(a).expect("reload A");
+        assert!(reloaded.entries.iter().any(|e| e.text == "Tacos"));
+        assert!(reloaded.entries.iter().any(|e| e.text == "Paella"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_list_delete_raises_a_notice() {
+        let (_dir, mut ctrl, now) = test_controller();
+        let a = ctrl.doc().id;
+        ctrl.create_new_list("B".into(), now).expect("create B");
+        let b = ctrl.doc().id;
+        ctrl.switch_list(a, now).expect("switch A");
+        ctrl.flush_storage().expect("flush lists");
+
+        let lists_dir = ctrl.store.paths().lists_dir();
+        let _lists_guard = crate::test_support::PermissionsGuard::set_mode(&lists_dir, 0o555);
+        if crate::test_support::permissions_are_ignored(&lists_dir) {
+            return;
+        }
+
+        assert!(ctrl.delete_list(b, now).is_err());
+        assert_eq!(
+            crate::test_support::warnings(&ctrl),
+            [Warning::ListDeleteFailed { title: "B".to_owned(), reason: Reason::PermissionDenied }]
+        );
+        assert!(ctrl.summaries().iter().any(|s| s.id == b));
     }
 }

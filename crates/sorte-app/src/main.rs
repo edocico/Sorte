@@ -37,7 +37,7 @@ use sorte_audio::AudioController;
 use sorte_core::{EntryId, ListId, ResultAction};
 use sorte_pickers::{PointerEvent, PointerPhase, Viewport};
 use sorte_stage::{CpuStage, GpuConfig, StageConfig, VelloStage, init_gpu};
-use sorte_store::{Language, Store, ThemeMode};
+use sorte_store::{IoChannel, Language, Store, ThemeMode};
 
 use crate::controller::{AppController, ControllerInit, PickerFieldKind};
 use crate::fonts::bundled_assets;
@@ -180,15 +180,19 @@ fn run() -> anyhow::Result<()> {
     }
 
     let assets = bundled_assets().context("load bundled fonts")?;
+    let ui = MainWindow::new().context("create Slint MainWindow")?;
+    let wake_ui = ui.as_weak();
+    let io = IoChannel::new(move || {
+        let _ = wake_ui.upgrade_in_event_loop(|ui| ui.invoke_io_reports_ready());
+    });
     let now = Instant::now();
-    let mut ctrl = AppController::new(ControllerInit { store, startup, audio, assets }, now);
+    let mut ctrl = AppController::new(ControllerInit { store, startup, audio, assets, io }, now);
     ctrl.set_os_language(locale::os_language());
     if cli.overlay {
         ctrl.set_debug_overlay(true);
     }
     let ctrl = Rc::new(RefCell::new(ctrl));
 
-    let ui = MainWindow::new().context("create Slint MainWindow")?;
     ui.set_app_version(env!("CARGO_PKG_VERSION").into());
     if let Some(ws) = ctrl.borrow().app_settings().window_size {
         ui.window().set_size(slint::PhysicalSize::new(ws.width, ws.height));
@@ -958,6 +962,29 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
             sync_ui(&win, &ctrl);
         });
     }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_io_reports_ready(move || {
+            let Some(win) = weak.upgrade() else { return };
+            match c.try_borrow_mut() {
+                Ok(mut ctrl) => {
+                    if ctrl.drain_io_reports() {
+                        sync_ui(&win, &ctrl);
+                    }
+                }
+                Err(_) => {
+                    let retry = win.as_weak();
+                    Timer::single_shot(Duration::from_millis(50), move || {
+                        if let Some(win) = retry.upgrade() {
+                            win.invoke_io_reports_ready();
+                        }
+                    });
+                }
+            }
+        });
+    }
 }
 
 fn handle_stage_pointer(
@@ -1281,6 +1308,21 @@ fn notice_row(notice: &Notice) -> NoticeRow {
             reason: io_reason(*reason),
             ..base
         },
+        Warning::SettingsSaveFailed { reason } => {
+            NoticeRow { kind: NoticeKind::SettingsSaveFailed, reason: io_reason(*reason), ..base }
+        }
+        Warning::ListSaveFailed { title, reason, .. } => NoticeRow {
+            kind: NoticeKind::ListSaveFailed,
+            subject: SharedString::from(title.as_str()),
+            reason: io_reason(*reason),
+            ..base
+        },
+        Warning::ListDeleteFailed { title, reason } => NoticeRow {
+            kind: NoticeKind::ListDeleteFailed,
+            subject: SharedString::from(title.as_str()),
+            reason: io_reason(*reason),
+            ..base
+        },
     }
 }
 
@@ -1329,5 +1371,28 @@ mod tests {
         assert_eq!(unavailable.kind, NoticeKind::DataFolderReset);
         assert_eq!(unavailable.path, "/mnt/usb/Sorte");
         assert_eq!(unavailable.reason, IoReason::PermissionDenied);
+    }
+
+    #[test]
+    fn notice_rows_name_the_list_that_failed_to_save() {
+        let save = notice_row(&Notice {
+            id: 4,
+            warning: Warning::ListSaveFailed {
+                list: ListId::random(),
+                title: "Pranzo".to_owned(),
+                reason: Reason::DiskFull,
+            },
+        });
+        assert_eq!(save.kind, NoticeKind::ListSaveFailed);
+        assert_eq!(save.subject, "Pranzo");
+        assert_eq!(save.reason, IoReason::DiskFull);
+
+        let delete = notice_row(&Notice {
+            id: 5,
+            warning: Warning::ListDeleteFailed { title: "B".to_owned(), reason: Reason::PermissionDenied },
+        });
+        assert_eq!(delete.kind, NoticeKind::ListDeleteFailed);
+        assert_eq!(delete.subject, "B");
+        assert_eq!(delete.reason, IoReason::PermissionDenied);
     }
 }

@@ -380,6 +380,7 @@ export component MainWindow inherits Window {
     callback set-picker-choice(string, string);
     callback set-sound-enabled(int, bool);
     callback dismiss-notice(int);
+    callback io-reports-ready();
     callback clear-history();
 
     callback result-action(int); // 0=Done, 1=HideChoice, 2=HideAllInstances, 3=AddCount

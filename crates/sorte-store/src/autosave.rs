@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use sorte_core::{ListDoc, ListId};
 
-use crate::{AppSettings, FailureKind, IoChannel, IoOp, IoReport, IoReporter, Store, StoreError};
+use crate::{AppSettings, FailureKind, IoOp, IoReport, IoReporter, Store, StoreError};
 
 /// Default trailing debounce delay before flushing pending edits to disk.
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(500);
@@ -41,12 +41,6 @@ pub struct AutosaveWorker {
 }
 
 impl AutosaveWorker {
-    /// Spawns a background worker with [`DEFAULT_DEBOUNCE`] (500 ms) whose reports nobody
-    /// receives. Failed saves are still kept and retried.
-    pub fn new(store: Store) -> Self {
-        Self::with_reporter(store, IoChannel::new(|| {}).reporter)
-    }
-
     /// Spawns a background worker with [`DEFAULT_DEBOUNCE`] (500 ms) that reports failed and
     /// recovered saves through `reporter`.
     pub fn with_reporter(store: Store, reporter: IoReporter) -> Self {

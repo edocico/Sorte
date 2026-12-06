@@ -5,7 +5,8 @@
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use sorte_store::{DataDirIssue, FailureKind, SettingsIssue, StartupReport};
+use sorte_core::ListId;
+use sorte_store::{DataDirIssue, FailureKind, IoOp, SettingsIssue, StartupReport};
 
 /// Categorized I/O or file-format reason surfaced to Slint (`IoReason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,12 +59,20 @@ pub enum Warning {
     ListsSetAside { count: usize, folder: PathBuf },
     /// A list file or lists directory could not be opened.
     OpenFailed { path: PathBuf, reason: Reason },
+    /// Background save of `settings.json` failed with an I/O error.
+    SettingsSaveFailed { reason: Reason },
+    /// Background save of a list failed with an I/O error.
+    ListSaveFailed { list: ListId, title: String, reason: Reason },
+    /// Deleting a list file failed.
+    ListDeleteFailed { title: String, reason: Reason },
 }
 
 impl Warning {
     fn same_subject(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::OpenFailed { path: a, .. }, Self::OpenFailed { path: b, .. }) => a == b,
+            (Self::ListSaveFailed { list: a, .. }, Self::ListSaveFailed { list: b, .. }) => a == b,
+            (Self::ListDeleteFailed { title: a, .. }, Self::ListDeleteFailed { title: b, .. }) => a == b,
             _ => mem::discriminant(self) == mem::discriminant(other),
         }
     }
@@ -141,6 +150,17 @@ impl Notices {
         };
         self.items.remove(pos);
         true
+    }
+
+    /// Removes any active save-failure notice matching `op`, returning whether one was removed.
+    pub fn resolve_save(&mut self, op: IoOp) -> bool {
+        let before = self.items.len();
+        self.items.retain(|n| match (&n.warning, op) {
+            (Warning::SettingsSaveFailed { .. }, IoOp::SaveSettings) => false,
+            (Warning::ListSaveFailed { list, .. }, IoOp::SaveList(id)) => *list != id,
+            _ => true,
+        });
+        self.items.len() != before
     }
 
     /// Returns all active notices in display order.
