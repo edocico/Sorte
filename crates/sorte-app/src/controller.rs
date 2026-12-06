@@ -1,6 +1,7 @@
 //! Headless application state machine connecting `sorte-core`, `sorte-store`,
 //! `sorte-pickers` (via `PickerRegistry`), `sorte-anim::FrameClock`, and `sorte-audio`.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use chrono::Utc;
@@ -80,6 +81,13 @@ struct ActiveSpin {
     restart_needed: bool,
 }
 
+/// Live drag preview kept out of `ListDoc`, `UndoHistory`, and autosave until slider release.
+#[derive(Clone, Debug, PartialEq)]
+enum SliderPreview {
+    SpinDuration(u32),
+    PickerSetting { key: String, value: Value },
+}
+
 /// Controller owning application state, persistence, audio, and picker lifecycle.
 pub struct AppController {
     store: Store,
@@ -112,6 +120,7 @@ pub struct AppController {
 
     active_spin: Option<ActiveSpin>,
     pending_result: Option<PendingResult>,
+    slider_preview: Option<SliderPreview>,
 }
 
 impl AppController {
@@ -180,6 +189,7 @@ impl AppController {
             status_banner,
             active_spin: None,
             pending_result: None,
+            slider_preview: None,
         })
     }
 
@@ -269,11 +279,20 @@ impl AppController {
             .collect()
     }
 
+    /// Returns the spin duration currently displayed (live drag preview, or document setting).
+    pub fn shown_spin_duration(&self) -> u32 {
+        match self.slider_preview {
+            Some(SliderPreview::SpinDuration(secs)) => secs,
+            _ => self.doc.settings.spin_duration_secs,
+        }
+    }
+
     /// Generates UI field descriptors from the active picker's [`sorte_pickers::SettingsSchema`].
     pub fn picker_schema_fields(&self) -> Vec<PickerFieldView> {
         let lang = self.ui_language().picker_language();
         let schema = self.picker.settings_schema();
-        let validated = schema.validate(&self.doc.picker_settings);
+        let effective = self.effective_picker_settings();
+        let validated = schema.validate(&effective);
         schema
             .fields()
             .iter()
@@ -333,6 +352,7 @@ impl AppController {
 
     /// Updates an integer picker setting defined in the active picker's schema.
     pub fn set_picker_int(&mut self, key: &str, value: i64) -> bool {
+        self.clear_slider_preview();
         let schema = self.picker.settings_schema();
         let Some(SettingField::Int(f)) = schema.fields().iter().find(|f| f.key() == key) else {
             return false;
@@ -342,6 +362,7 @@ impl AppController {
 
     /// Updates a float picker setting defined in the active picker's schema.
     pub fn set_picker_float(&mut self, key: &str, value: f64) -> bool {
+        self.clear_slider_preview();
         if !value.is_finite() {
             return false;
         }
@@ -350,6 +371,40 @@ impl AppController {
             return false;
         };
         self.update_picker_setting_value(key, json!(value.clamp(f.min, f.max)))
+    }
+
+    /// Previews an integer picker setting while dragging without mutating the document or undo stack.
+    pub fn preview_picker_int(&mut self, key: &str, value: i64) -> bool {
+        if self.is_spinning() {
+            return false;
+        }
+        let schema = self.picker.settings_schema();
+        let Some(SettingField::Int(f)) = schema.fields().iter().find(|f| f.key() == key) else {
+            return false;
+        };
+        let clamped = value.clamp(f.min, f.max);
+        let current = schema.validate(&self.effective_picker_settings()).int(f);
+        if clamped == current {
+            return false;
+        }
+        self.set_picker_setting_preview(key, json!(clamped))
+    }
+
+    /// Previews a float picker setting while dragging without mutating the document or undo stack.
+    pub fn preview_picker_float(&mut self, key: &str, value: f64) -> bool {
+        if self.is_spinning() || !value.is_finite() {
+            return false;
+        }
+        let schema = self.picker.settings_schema();
+        let Some(SettingField::Float(f)) = schema.fields().iter().find(|f| f.key() == key) else {
+            return false;
+        };
+        let clamped = value.clamp(f.min, f.max);
+        let current = schema.validate(&self.effective_picker_settings()).float(f);
+        if clamped == current {
+            return false;
+        }
+        self.set_picker_setting_preview(key, json!(clamped))
     }
 
     /// Updates a choice picker setting defined in the active picker's schema.
@@ -371,6 +426,34 @@ impl AppController {
         }
         obj.insert(key.to_owned(), new_val);
         self.apply_edit(Edit::SetPickerSettings(Value::Object(obj)))
+    }
+
+    fn set_picker_setting_preview(&mut self, key: &str, new_val: Value) -> bool {
+        self.clear_slider_preview();
+        let doc_matches = self.doc.picker_settings.as_object().and_then(|o| o.get(key)) == Some(&new_val);
+        if !doc_matches {
+            self.slider_preview = Some(SliderPreview::PickerSetting { key: key.to_owned(), value: new_val });
+        }
+        self.prepared = false;
+        self.scene_dirty = true;
+        true
+    }
+
+    fn effective_picker_settings(&self) -> Cow<'_, Value> {
+        if let Some(SliderPreview::PickerSetting { key, value }) = &self.slider_preview {
+            let mut obj = self.doc.picker_settings.as_object().cloned().unwrap_or_default();
+            obj.insert(key.clone(), value.clone());
+            Cow::Owned(Value::Object(obj))
+        } else {
+            Cow::Borrowed(&self.doc.picker_settings)
+        }
+    }
+
+    fn clear_slider_preview(&mut self) {
+        if let Some(SliderPreview::PickerSetting { .. }) = self.slider_preview.take() {
+            self.prepared = false;
+            self.scene_dirty = true;
+        }
     }
 
     /// Returns `true` when frames must continue ticking (spinning or idle animation).
@@ -398,6 +481,7 @@ impl AppController {
         if self.is_spinning() {
             return false;
         }
+        self.clear_slider_preview();
         match edit.apply(&mut self.doc) {
             Ok(inverse) => {
                 self.history.record(inverse);
@@ -414,6 +498,7 @@ impl AppController {
         if self.is_spinning() {
             return false;
         }
+        self.clear_slider_preview();
         let Some(edit) = self.history.take_undo() else {
             return false;
         };
@@ -433,6 +518,7 @@ impl AppController {
         if self.is_spinning() {
             return false;
         }
+        self.clear_slider_preview();
         let Some(edit) = self.history.take_redo() else {
             return false;
         };
@@ -561,8 +647,25 @@ impl AppController {
         self.apply_edit(Edit::ReplaceAllEntries(entries))
     }
 
+    /// Previews a spin duration (`1..=30` s) while dragging without creating an undo step or saving.
+    pub fn preview_spin_duration(&mut self, secs: u32) -> bool {
+        if self.is_spinning() {
+            return false;
+        }
+        let clamped = secs.clamp(*SPIN_DURATION_SECS.start(), *SPIN_DURATION_SECS.end());
+        if clamped == self.shown_spin_duration() {
+            return false;
+        }
+        self.clear_slider_preview();
+        if clamped != self.doc.settings.spin_duration_secs {
+            self.slider_preview = Some(SliderPreview::SpinDuration(clamped));
+        }
+        true
+    }
+
     /// Updates spin duration (`1..=30` s).
     pub fn set_spin_duration(&mut self, secs: u32) -> bool {
+        self.clear_slider_preview();
         let clamped = secs.clamp(*SPIN_DURATION_SECS.start(), *SPIN_DURATION_SECS.end());
         if clamped == self.doc.settings.spin_duration_secs {
             return false;
@@ -599,6 +702,7 @@ impl AppController {
 
     /// Starts a new fair draw + choreography, or returns `false` if unavailable/already spinning.
     pub fn start_spin(&mut self, fling: Option<f64>, now: Instant) -> bool {
+        self.clear_slider_preview();
         if self.is_spinning() || self.pending_result.is_some() {
             return false;
         }
@@ -960,7 +1064,8 @@ impl AppController {
             return;
         }
         let view = ListView::new(&self.doc);
-        let validated = self.picker.settings_schema().validate(&self.doc.picker_settings);
+        let effective = self.effective_picker_settings();
+        let validated = self.picker.settings_schema().validate(&effective);
         match self.picker.prepare(&view, &validated, viewport, &mut self.assets) {
             Ok(()) => self.prepare_error = None,
             Err(err) => self.prepare_error = Some(err),
@@ -983,6 +1088,7 @@ impl AppController {
     }
 
     fn set_active_doc(&mut self, doc: ListDoc, now: Instant) {
+        self.clear_slider_preview();
         self.doc = doc;
         self.history.clear();
         self.pending_result = None;
@@ -1357,5 +1463,75 @@ mod tests {
         assert!(!ctrl.undo());
         assert_eq!(ctrl.doc().title, "t1");
         assert!(!ctrl.can_undo());
+    }
+
+    #[test]
+    fn a_duration_drag_through_several_values_is_one_undo_step() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        for secs in [9, 12, 15, 20] {
+            assert!(ctrl.preview_spin_duration(secs));
+        }
+        assert!(!ctrl.can_undo());
+        assert_eq!(ctrl.doc().settings.spin_duration_secs, 8);
+        assert_eq!(ctrl.shown_spin_duration(), 20);
+
+        assert!(ctrl.set_spin_duration(20));
+        assert_eq!(ctrl.doc().settings.spin_duration_secs, 20);
+        assert!(ctrl.undo());
+        assert_eq!(ctrl.doc().settings.spin_duration_secs, 8);
+        assert!(!ctrl.can_undo());
+    }
+
+    #[test]
+    fn a_speed_drag_is_one_undo_step() {
+        let (_dir, mut ctrl, now) = test_controller();
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        let _ = ctrl.step_frame(now, vp, "vello-cpu", false);
+        assert!(!ctrl.is_scene_dirty());
+
+        for speed in 6..=9 {
+            assert!(ctrl.preview_picker_int("speed", speed));
+        }
+        assert!(!ctrl.can_undo());
+        assert!(ctrl.is_scene_dirty());
+        assert_eq!(ctrl.picker_schema_fields()[0].kind, PickerFieldKind::Int { value: 9, min: 1, max: 10 });
+        assert_ne!(ctrl.doc().picker_settings.get("speed"), Some(&json!(9)));
+
+        assert!(ctrl.set_picker_int("speed", 9));
+        assert!(ctrl.undo());
+        assert_eq!(ctrl.picker_schema_fields()[0].kind, PickerFieldKind::Int { value: 5, min: 1, max: 10 });
+        assert!(!ctrl.can_undo());
+    }
+
+    #[test]
+    fn a_drag_released_on_its_start_value_leaves_no_undo_step() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        assert!(ctrl.preview_spin_duration(12));
+        assert!(!ctrl.set_spin_duration(8));
+        assert!(!ctrl.can_undo());
+        assert_eq!(ctrl.shown_spin_duration(), 8);
+    }
+
+    #[test]
+    fn an_undo_during_a_drag_drops_the_preview() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        assert!(ctrl.set_spin_duration(10));
+        assert!(ctrl.preview_spin_duration(20));
+        assert!(ctrl.undo());
+        assert_eq!(ctrl.doc().settings.spin_duration_secs, 8);
+        assert_eq!(ctrl.shown_spin_duration(), 8);
+        assert!(ctrl.can_redo());
+    }
+
+    #[test]
+    fn slider_previews_are_never_saved() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        assert!(ctrl.set_spin_duration(10));
+        assert!(ctrl.preview_spin_duration(20));
+        assert!(ctrl.preview_picker_int("speed", 9));
+        ctrl.flush_storage().expect("flush");
+        let saved = ctrl.store.load_list(ctrl.doc().id).expect("load saved");
+        assert_eq!(saved.settings.spin_duration_secs, 10);
+        assert_ne!(saved.picker_settings.get("speed"), Some(&json!(9)));
     }
 }

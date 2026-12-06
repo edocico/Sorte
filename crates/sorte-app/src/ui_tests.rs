@@ -140,6 +140,42 @@ fn click(ui: &MainWindow, id: &str) {
     element(ui, id).mock_single_click(PointerEventButton::Left);
 }
 
+/// Clicks `id` at fraction `fx` of its width and vertical midpoint.
+fn click_at(ui: &MainWindow, id: &str, fx: f32) {
+    let el = element(ui, id);
+    let pos = el.absolute_position();
+    let size = el.size();
+    let pt = slint::LogicalPosition::new(pos.x + size.width * fx, pos.y + size.height / 2.0);
+    let button = PointerEventButton::Left;
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position: pt });
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position: pt, button });
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position: pt, button });
+    settle();
+}
+
+/// Drags `slider` starting from its thumb center for `start_val` across `deltas` pixels, then releases.
+fn drag_slider(ui: &MainWindow, slider: &ElementHandle, start_val: f32, min: f32, max: f32, deltas: &[f32]) {
+    let pos = slider.absolute_position();
+    let size = slider.size();
+    let track = (size.width - 20.0).max(1.0);
+    let frac = ((start_val - min) / (max - min)).clamp(0.0, 1.0);
+    let x0 = pos.x + 10.0 + frac * track;
+    let y = pos.y + size.height / 2.0;
+    let button = PointerEventButton::Left;
+
+    let p0 = slint::LogicalPosition::new(x0, y);
+    ui.window().dispatch_event(WindowEvent::PointerMoved { position: p0 });
+    ui.window().dispatch_event(WindowEvent::PointerPressed { position: p0, button });
+    for &dx in deltas {
+        let p = slint::LogicalPosition::new(x0 + dx, y);
+        ui.window().dispatch_event(WindowEvent::PointerMoved { position: p });
+    }
+    let last_dx = deltas.last().copied().unwrap_or(0.0);
+    let end = slint::LogicalPosition::new(x0 + last_dx, y);
+    ui.window().dispatch_event(WindowEvent::PointerReleased { position: end, button });
+    settle();
+}
+
 /// A call counter and a callback that bumps it. The callback holds only the counter: a spy that
 /// held the window would form a cycle and leak it.
 fn counter() -> (Rc<Cell<u32>>, impl Fn() + 'static) {
@@ -828,4 +864,90 @@ fn the_entry_row_remove_button_fits_the_side_panel() {
         assert_inside(&x, &panel, "side-panel");
         assert_inside(&x, &list, "entry-list");
     }
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn dragging_the_duration_slider_is_one_undo_step() {
+    let h = wired_window();
+    h.ui.set_active_tab(1);
+    let slider = by_type(&h.ui, "Slider").remove(0);
+    drag_slider(&h.ui, &slider, 8.0, 1.0, 30.0, &[15.0, 30.0, 45.0, 60.0]);
+
+    assert!(h.ctrl.borrow().doc().settings.spin_duration_secs > 8);
+    assert!(h.ctrl.borrow().can_undo());
+
+    h.ui.invoke_undo();
+    settle();
+    assert_eq!(h.ctrl.borrow().doc().settings.spin_duration_secs, 8);
+    assert!(!h.ctrl.borrow().can_undo());
+    assert_eq!(slider.accessible_value().as_deref(), Some("8"));
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn dragging_the_speed_slider_moves_several_steps() {
+    use crate::controller::PickerFieldKind;
+
+    let h = wired_window();
+    h.ui.set_active_tab(1);
+    let slider = by_type(&h.ui, "Slider").remove(1);
+    drag_slider(&h.ui, &slider, 5.0, 1.0, 10.0, &[40.0, 80.0, 120.0, 160.0]);
+
+    let fields = h.ctrl.borrow().picker_schema_fields();
+    assert!(matches!(fields[0].kind, PickerFieldKind::Int { value: 9, .. }), "got {:?}", fields[0].kind);
+
+    h.ui.invoke_undo();
+    settle();
+    let fields = h.ctrl.borrow().picker_schema_fields();
+    assert!(matches!(fields[0].kind, PickerFieldKind::Int { value: 5, .. }), "got {:?}", fields[0].kind);
+    assert!(!h.ctrl.borrow().can_undo());
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn space_draws_after_moving_a_picker_slider() {
+    let h = wired_window();
+    h.ui.set_active_tab(1);
+    let _ = h.ctrl.borrow_mut().step_frame(
+        Instant::now(),
+        Viewport { width: 800, height: 600, scale: 1.0 },
+        "vello-cpu",
+        false,
+    );
+    click_at(&h.ui, "schema-int-slider", 0.9);
+    assert_ne!(h.ui.get_picker_fields().row_data(0).unwrap().num_val, 5.0);
+
+    press(&h.ui, Key::Space);
+    assert!(h.ctrl.borrow().is_spinning());
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn a_duration_arrow_key_press_is_one_undo_step() {
+    let h = wired_window();
+    h.ui.set_active_tab(1);
+    let _ = h.ctrl.borrow_mut().step_frame(
+        Instant::now(),
+        Viewport { width: 800, height: 600, scale: 1.0 },
+        "vello-cpu",
+        false,
+    );
+    let slider = by_type(&h.ui, "Slider").remove(0);
+    drag_slider(&h.ui, &slider, 8.0, 1.0, 30.0, &[]);
+    assert_eq!(h.ctrl.borrow().doc().settings.spin_duration_secs, 8);
+
+    press(&h.ui, Key::RightArrow);
+    assert_eq!(h.ctrl.borrow().doc().settings.spin_duration_secs, 9);
+    press(&h.ui, Key::RightArrow);
+    assert_eq!(h.ctrl.borrow().doc().settings.spin_duration_secs, 10);
+
+    h.ui.invoke_undo();
+    assert_eq!(h.ctrl.borrow().doc().settings.spin_duration_secs, 9);
+    h.ui.invoke_undo();
+    assert_eq!(h.ctrl.borrow().doc().settings.spin_duration_secs, 8);
+    assert!(!h.ctrl.borrow().can_undo());
+
+    press(&h.ui, Key::Space);
+    assert!(h.ctrl.borrow().is_spinning());
 }

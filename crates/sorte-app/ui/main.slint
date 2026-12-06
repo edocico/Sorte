@@ -52,13 +52,10 @@ export struct SchemaFieldRow {
     label: string,
     kind: int, // 0 = bool, 1 = int, 2 = float, 3 = choice
     bool-val: bool,
-    int-val: int,
-    int-min: int,
-    int-max: int,
-    float-val: float,
-    float-min: float,
-    float-max: float,
-    float-step: float,
+    num-val: float,
+    num-min: float,
+    num-max: float,
+    num-step: float,
     choice-selected: string,
     choices: [ChoiceOption],
 }
@@ -152,7 +149,7 @@ export component MainWindow inherits Window {
     // Schema-driven picker registry & list settings
     in property <[PickerOption]> pickers: [];
     in property <[SchemaFieldRow]> picker-fields: [];
-    in-out property <int> spin-duration-secs: 8;
+    in-out property <float> spin-duration-secs: 8;
     in-out property <bool> sound-start: true;
     in-out property <bool> sound-ticks: true;
     in-out property <bool> sound-end: true;
@@ -231,9 +228,12 @@ export component MainWindow inherits Window {
 
     callback select-picker(string);
     callback select-picker-index(int);
+    callback preview-spin-duration(int);
     callback set-spin-duration(int);
     callback set-picker-bool(string, bool);
+    callback preview-picker-int(string, int);
     callback set-picker-int(string, int);
+    callback preview-picker-float(string, float);
     callback set-picker-float(string, float);
     callback set-picker-choice(string, string);
     callback set-sound-enabled(int, bool);
@@ -825,15 +825,16 @@ export component MainWindow inherits Window {
                             VerticalLayout {
                                 spacing: 4px;
                                 Text {
-                                    text: @tr("Duration: {} s", root.spin-duration-secs);
+                                    text: @tr("Duration: {} s", round(root.spin-duration-secs));
                                     color: Tokens.text-primary;
                                     font-size: 13px;
                                 }
                                 Slider {
                                     minimum: 1;
                                     maximum: 30;
-                                    value: root.spin-duration-secs;
-                                    changed(v) => { root.set-spin-duration(round(v)); }
+                                    value <=> root.spin-duration-secs;
+                                    changed(v) => { root.preview-spin-duration(round(v)); }
+                                    released(v) => { root.set-spin-duration(round(v)); }
                                 }
                             }
 
@@ -842,35 +843,39 @@ export component MainWindow inherits Window {
                                 spacing: 4px;
                                 if f.kind == 0: Switch {
                                     text: f.label;
-                                    checked: f.bool-val;
+                                    checked <=> f.bool-val;
                                     toggled => { root.set-picker-bool(f.key, self.checked); }
                                 }
                                 if f.kind == 1: VerticalLayout {
                                     spacing: 4px;
                                     Text {
-                                        text: f.label + ": " + f.int-val;
+                                        text: f.label + ": " + round(f.num-val);
                                         color: Tokens.text-primary;
                                         font-size: 13px;
                                     }
-                                    Slider {
-                                        minimum: f.int-min;
-                                        maximum: f.int-max;
-                                        value: f.int-val;
-                                        changed(v) => { root.set-picker-int(f.key, round(v)); }
+                                    schema-int-slider := Slider {
+                                        minimum: f.num-min;
+                                        maximum: f.num-max;
+                                        step: f.num-step;
+                                        value <=> f.num-val;
+                                        changed(v) => { root.preview-picker-int(f.key, round(v)); }
+                                        released(v) => { root.set-picker-int(f.key, round(v)); }
                                     }
                                 }
                                 if f.kind == 2: VerticalLayout {
                                     spacing: 4px;
                                     Text {
-                                        text: f.label + ": " + round(f.float-val * 100) / 100;
+                                        text: f.label + ": " + round(f.num-val * 100) / 100;
                                         color: Tokens.text-primary;
                                         font-size: 13px;
                                     }
-                                    Slider {
-                                        minimum: f.float-min;
-                                        maximum: f.float-max;
-                                        value: f.float-val;
-                                        changed(v) => { root.set-picker-float(f.key, v); }
+                                    schema-float-slider := Slider {
+                                        minimum: f.num-min;
+                                        maximum: f.num-max;
+                                        step: f.num-step;
+                                        value <=> f.num-val;
+                                        changed(v) => { root.preview-picker-float(f.key, v); }
+                                        released(v) => { root.set-picker-float(f.key, v); }
                                     }
                                 }
                                 if f.kind == 3: VerticalLayout {

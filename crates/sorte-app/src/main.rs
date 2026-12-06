@@ -26,7 +26,8 @@ use slint::winit_030::WinitWindowAccessor;
 #[cfg(not(target_os = "macos"))]
 use slint::winit_030::{EventResult, winit::event::WindowEvent};
 use slint::{
-    BackendSelector, ComponentHandle, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode, VecModel,
+    BackendSelector, ComponentHandle, Model, ModelRc, Rgba8Pixel, SharedPixelBuffer, SharedString, Timer, TimerMode,
+    VecModel,
 };
 #[cfg(target_os = "macos")]
 use slint::{GraphicsAPI, RenderingState};
@@ -661,14 +662,25 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
     }
 
     {
+        let c = Rc::clone(ctrl);
+        ui.on_preview_spin_duration(move |secs| {
+            let mut ctrl = c.borrow_mut();
+            if secs > 0 {
+                ctrl.preview_spin_duration(secs as u32);
+            }
+        });
+    }
+
+    {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
         ui.on_set_spin_duration(move |secs| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if secs > 0 && ctrl.set_spin_duration(secs as u32) {
-                sync_ui(&win, &ctrl);
+            if secs > 0 {
+                ctrl.set_spin_duration(secs as u32);
             }
+            sync_ui(&win, &ctrl);
         });
     }
 
@@ -678,8 +690,19 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         ui.on_set_picker_bool(move |key, val| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if ctrl.set_picker_bool(key.as_str(), val) {
-                sync_ui(&win, &ctrl);
+            ctrl.set_picker_bool(key.as_str(), val);
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_preview_picker_int(move |key, val| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.preview_picker_int(key.as_str(), i64::from(val)) {
                 request_draw(&win);
             }
         });
@@ -691,8 +714,19 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         ui.on_set_picker_int(move |key, val| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if ctrl.set_picker_int(key.as_str(), i64::from(val)) {
-                sync_ui(&win, &ctrl);
+            ctrl.set_picker_int(key.as_str(), i64::from(val));
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
+        });
+    }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_preview_picker_float(move |key, val| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if ctrl.preview_picker_float(key.as_str(), f64::from(val)) {
                 request_draw(&win);
             }
         });
@@ -704,10 +738,9 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         ui.on_set_picker_float(move |key, val| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if ctrl.set_picker_float(key.as_str(), f64::from(val)) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
-            }
+            ctrl.set_picker_float(key.as_str(), f64::from(val));
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
         });
     }
 
@@ -1030,13 +1063,10 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
                 label: SharedString::from(f.label),
                 kind: 0,
                 bool_val: val,
-                int_val: 0,
-                int_min: 0,
-                int_max: 0,
-                float_val: 0.0,
-                float_min: 0.0,
-                float_max: 1.0,
-                float_step: 0.1,
+                num_val: 0.0,
+                num_min: 0.0,
+                num_max: 1.0,
+                num_step: 1.0,
                 choice_selected: SharedString::default(),
                 choices: ModelRc::default(),
             },
@@ -1045,13 +1075,10 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
                 label: SharedString::from(f.label),
                 kind: 1,
                 bool_val: false,
-                int_val: value as i32,
-                int_min: min as i32,
-                int_max: max as i32,
-                float_val: 0.0,
-                float_min: 0.0,
-                float_max: 1.0,
-                float_step: 0.1,
+                num_val: value as f32,
+                num_min: min as f32,
+                num_max: max as f32,
+                num_step: 1.0,
                 choice_selected: SharedString::default(),
                 choices: ModelRc::default(),
             },
@@ -1060,13 +1087,10 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
                 label: SharedString::from(f.label),
                 kind: 2,
                 bool_val: false,
-                int_val: 0,
-                int_min: 0,
-                int_max: 0,
-                float_val: value as f32,
-                float_min: min as f32,
-                float_max: max as f32,
-                float_step: step as f32,
+                num_val: value as f32,
+                num_min: min as f32,
+                num_max: max as f32,
+                num_step: step as f32,
                 choice_selected: SharedString::default(),
                 choices: ModelRc::default(),
             },
@@ -1080,22 +1104,21 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
                     label: SharedString::from(f.label),
                     kind: 3,
                     bool_val: false,
-                    int_val: 0,
-                    int_min: 0,
-                    int_max: 0,
-                    float_val: 0.0,
-                    float_min: 0.0,
-                    float_max: 1.0,
-                    float_step: 0.1,
+                    num_val: 0.0,
+                    num_min: 0.0,
+                    num_max: 1.0,
+                    num_step: 1.0,
                     choice_selected: SharedString::from(selected),
                     choices: ModelRc::new(VecModel::from(choices)),
                 }
             }
         })
         .collect();
-    ui.set_picker_fields(ModelRc::new(VecModel::from(field_rows)));
+    if let Some(model) = models::sync_model(&ui.get_picker_fields(), field_rows, same_field_row) {
+        ui.set_picker_fields(model);
+    }
 
-    ui.set_spin_duration_secs(doc.settings.spin_duration_secs as i32);
+    ui.set_spin_duration_secs(ctrl.shown_spin_duration() as f32);
     ui.set_sound_start(!matches!(doc.settings.sounds.start, sorte_core::SoundChoice::Off));
     ui.set_sound_ticks(!matches!(doc.settings.sounds.ticks, sorte_core::SoundChoice::Off));
     ui.set_sound_end(!matches!(doc.settings.sounds.end, sorte_core::SoundChoice::Off));
@@ -1142,6 +1165,20 @@ fn theme_index(theme: ThemeMode) -> i32 {
         ThemeMode::Light => 1,
         ThemeMode::Dark => 2,
     }
+}
+
+fn same_field_row(a: &SchemaFieldRow, b: &SchemaFieldRow) -> bool {
+    a.key == b.key
+        && a.label == b.label
+        && a.kind == b.kind
+        && a.bool_val == b.bool_val
+        && a.num_val == b.num_val
+        && a.num_min == b.num_min
+        && a.num_max == b.num_max
+        && a.num_step == b.num_step
+        && a.choice_selected == b.choice_selected
+        && a.choices.row_count() == b.choices.row_count()
+        && (0..a.choices.row_count()).all(|i| a.choices.row_data(i) == b.choices.row_data(i))
 }
 
 /// A Slint colour as `[r, g, b, a]`.
