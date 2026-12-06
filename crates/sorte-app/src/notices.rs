@@ -5,7 +5,7 @@
 use std::mem;
 use std::path::{Path, PathBuf};
 
-use sorte_store::{DataDirIssue, SettingsIssue, StartupReport};
+use sorte_store::{DataDirIssue, FailureKind, SettingsIssue, StartupReport};
 
 /// Categorized I/O or file-format reason surfaced to Slint (`IoReason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,6 +28,15 @@ impl Reason {
             ErrorKind::StorageFull | ErrorKind::QuotaExceeded => Self::DiskFull,
             ErrorKind::NotFound | ErrorKind::NotADirectory => Self::Missing,
             _ => Self::Other,
+        }
+    }
+
+    /// Maps a [`FailureKind`] into a user-facing [`Reason`].
+    pub fn from_failure(kind: FailureKind) -> Self {
+        match kind {
+            FailureKind::Io(k) => Self::from_io(k),
+            FailureKind::Damaged => Self::Damaged,
+            FailureKind::Newer | FailureKind::Internal => Self::Other,
         }
     }
 }

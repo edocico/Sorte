@@ -23,7 +23,7 @@ use sorte_store::{
 };
 
 use crate::locale::{UiLanguage, resolve_language};
-use crate::notices::{Notice, Notices, startup_warnings};
+use crate::notices::{Notice, Notices, Reason, Warning, startup_warnings};
 use crate::registry::PickerRegistry;
 use crate::undo::UndoHistory;
 use sorte_store::SettingsIssue;
@@ -849,9 +849,20 @@ impl AppController {
             return Ok(());
         }
         self.flush_storage()?;
-        let loaded = self.store.load_list(id)?;
-        self.set_active_doc(loaded, now);
-        Ok(())
+        match self.store.load_list(id) {
+            Ok(loaded) => {
+                self.set_active_doc(loaded, now);
+                Ok(())
+            }
+            Err(err) => {
+                let reason = Reason::from_failure(err.failure_kind());
+                self.notices.push(Warning::OpenFailed { path: self.store.paths().list_path(id), reason });
+                if matches!(reason, Reason::Damaged | Reason::Missing) {
+                    self.summaries.remove(id);
+                }
+                Err(err)
+            }
+        }
     }
 
     /// Creates, saves, and activates a new list with 2 placeholder entries.
@@ -1188,8 +1199,6 @@ mod tests {
     use std::time::Duration;
 
     use sorte_pickers::LocalizedStr;
-
-    use crate::notices::Warning;
 
     use super::*;
     use crate::test_support::test_controller;
@@ -1733,5 +1742,25 @@ mod tests {
         let ctrl = crate::test_support::ctrl_with(store);
         assert_eq!(ctrl.doc().title, "Pranzo");
         assert!(ctrl.flush_storage().is_err());
+    }
+
+    #[test]
+    fn switching_to_a_damaged_list_reports_it_and_drops_it_from_the_lists() {
+        let (_dir, mut ctrl, now) = test_controller();
+        let a = ctrl.doc().id;
+        ctrl.create_new_list("B".into(), now).expect("create B");
+        ctrl.flush_storage().expect("flush lists");
+
+        let a_path = ctrl.store.paths().list_path(a);
+        std::fs::write(&a_path, b"{oops").expect("corrupt list A");
+
+        assert!(ctrl.switch_list(a, now).is_err());
+        assert_eq!(ctrl.doc().title, "B");
+        assert_eq!(ctrl.summaries().len(), 1);
+        assert_eq!(ctrl.summaries()[0].title, "B");
+        assert_eq!(
+            crate::test_support::warnings(&ctrl).last(),
+            Some(&Warning::OpenFailed { path: a_path, reason: Reason::Damaged })
+        );
     }
 }
