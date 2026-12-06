@@ -16,6 +16,7 @@ use tempfile::TempDir;
 use crate::controller::{AppController, ControllerInit};
 use crate::fonts::bundled_assets;
 use crate::notices::Warning;
+use crate::registry::PickerRegistry;
 
 /// Fixed UTC instant used when startup or recovery stamps corrupt backups in tests.
 pub(crate) fn fixed_now() -> DateTime<Utc> {
@@ -31,7 +32,14 @@ pub(crate) fn open_store(dir: &TempDir) -> Store {
 pub(crate) fn test_init(store: Store) -> ControllerInit {
     let startup = store.load_at_startup(fixed_now(), None);
     let assets = bundled_assets().expect("bundled assets");
-    ControllerInit { store, startup, audio: AudioController::silent(), assets, io: IoChannel::new(|| {}) }
+    ControllerInit {
+        store,
+        startup,
+        audio: AudioController::silent(),
+        assets,
+        io: IoChannel::new(|| {}),
+        registry: PickerRegistry::default(),
+    }
 }
 
 /// A controller on `store`, with silent audio and the bundled fonts.

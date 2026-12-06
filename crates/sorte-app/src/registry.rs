@@ -42,6 +42,12 @@ impl Default for PickerRegistry {
 }
 
 impl PickerRegistry {
+    /// Builds a registry from explicit picker factories (tests only).
+    #[cfg(test)]
+    pub(crate) fn with_pickers(factories: Vec<fn() -> Box<dyn Picker>>) -> Self {
+        Self { entries: factories.into_iter().map(PickerEntry::new).collect() }
+    }
+
     /// All registered pickers in UI display / shortcut order.
     pub fn all(&self) -> &[PickerEntry] {
         &self.entries

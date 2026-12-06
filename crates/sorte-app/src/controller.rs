@@ -40,6 +40,33 @@ pub struct PendingResult {
     pub winner_text: String,
 }
 
+/// Reason the active picker cannot currently spin the active list.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum SpinBlock {
+    /// Fewer visible entries than the picker's minimum.
+    TooFewEntries { visible: usize, min: usize },
+    /// More visible entries than the picker's maximum.
+    TooManyEntries { visible: usize, max: usize },
+    /// The picker rejected the list for another reason.
+    PickerRefused,
+}
+
+impl SpinBlock {
+    /// Maps a [`PickerError`] to the UI-facing spin-block reason.
+    pub fn from_error(err: &PickerError) -> Self {
+        match err {
+            PickerError::EntryCount { count, accepted } if *count < *accepted.start() => {
+                Self::TooFewEntries { visible: *count, min: *accepted.start() }
+            }
+            PickerError::EntryCount { count, accepted } if *count > *accepted.end() => {
+                Self::TooManyEntries { visible: *count, max: *accepted.end() }
+            }
+            _ => Self::PickerRefused,
+        }
+    }
+}
+
 /// Registered picker summary prepared for UI display and selection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PickerOptionView {
@@ -105,6 +132,8 @@ pub struct ControllerInit {
     pub assets: Assets,
     /// Cross-thread channel for background autosave failure/recovery reports.
     pub io: IoChannel,
+    /// Available picker implementations.
+    pub registry: PickerRegistry,
 }
 
 /// Controller owning application state, persistence, audio, and picker lifecycle.
@@ -131,6 +160,7 @@ pub struct AppController {
     last_viewport: Option<Viewport>,
     prepared: bool,
     prepare_error: Option<PickerError>,
+    ui_refresh: bool,
     scene_dirty: bool,
     /// The scene's background, as the UI's theme reports it (`set_stage_bg`).
     stage_bg: Color,
@@ -147,7 +177,7 @@ pub struct AppController {
 impl AppController {
     /// Builds the controller from startup recovery results, never failing on corrupt files or read-only storage.
     pub fn new(init: ControllerInit, now: Instant) -> Self {
-        let ControllerInit { store, startup, audio, assets, io } = init;
+        let ControllerInit { store, startup, audio, assets, io, registry } = init;
         let mut app_settings = startup.settings.clone();
         let persist_settings = startup.settings_issue.as_ref().is_none_or(SettingsIssue::allows_saving);
 
@@ -176,7 +206,6 @@ impl AppController {
 
         let mut summaries = ListSummaries::new(startup.lists);
         summaries.upsert(ListSummary::from_doc(&doc));
-        let registry = PickerRegistry::default();
         let picker = registry.instantiate_or_default(&doc.picker);
 
         let ctrl = Self {
@@ -199,6 +228,7 @@ impl AppController {
             last_viewport: None,
             prepared: false,
             prepare_error: None,
+            ui_refresh: false,
             scene_dirty: true,
             // The dark stage, until the UI reports its colour.
             stage_bg: Color::from_rgba8(0x1E, 0x1F, 0x24, 0xFF),
@@ -234,9 +264,23 @@ impl AppController {
         self.active_spin.is_some()
     }
 
+    /// Returns why the active picker cannot currently stage the list, if blocked.
+    pub fn spin_block(&self) -> Option<SpinBlock> {
+        let visible = self.doc.visible_entries().count();
+        if let Err(err) = self.picker.meta().accepts(visible) {
+            return Some(SpinBlock::from_error(&err));
+        }
+        self.prepare_error.as_ref().map(SpinBlock::from_error)
+    }
+
     /// Returns `true` when the active picker can currently stage the list.
     pub fn can_spin(&self) -> bool {
-        self.picker.meta().accepts(self.doc.visible_entries().count()).is_ok()
+        self.spin_block().is_none()
+    }
+
+    /// Returns `true` once after `ensure_prepared` changed the cached prepare error.
+    pub fn take_ui_refresh(&mut self) -> bool {
+        std::mem::replace(&mut self.ui_refresh, false)
     }
 
     /// Returns `true` if `undo()` can be invoked.
@@ -1165,9 +1209,10 @@ impl AppController {
         let view = ListView::new(&self.doc);
         let effective = self.effective_picker_settings();
         let validated = self.picker.settings_schema().validate(&effective);
-        match self.picker.prepare(&view, &validated, viewport, &mut self.assets) {
-            Ok(()) => self.prepare_error = None,
-            Err(err) => self.prepare_error = Some(err),
+        let new_error = self.picker.prepare(&view, &validated, viewport, &mut self.assets).err();
+        if new_error != self.prepare_error {
+            self.prepare_error = new_error;
+            self.ui_refresh = true;
         }
         self.prepared = true;
     }
@@ -1175,6 +1220,7 @@ impl AppController {
     fn sync_picker_instance(&mut self) {
         if self.picker.meta().id != self.doc.picker {
             self.picker = self.registry.instantiate_or_default(&self.doc.picker);
+            self.prepare_error = None;
             self.prepared = false;
         }
     }
@@ -1195,6 +1241,7 @@ impl AppController {
         self.rest = 0.0;
         self.idle_since = now;
         self.picker = self.registry.instantiate_or_default(&self.doc.picker);
+        self.prepare_error = None;
         self.prepared = false;
         self.scene_dirty = true;
         self.app_settings.active_list_id = Some(self.doc.id);
@@ -1920,5 +1967,144 @@ mod tests {
             [Warning::ListDeleteFailed { title: "B".to_owned(), reason: Reason::PermissionDenied }]
         );
         assert!(ctrl.summaries().iter().any(|s| s.id == b));
+    }
+
+    #[derive(Debug)]
+    struct StubPicker {
+        meta: sorte_pickers::PickerMeta,
+        prepare_min: usize,
+    }
+
+    impl Picker for StubPicker {
+        fn meta(&self) -> &sorte_pickers::PickerMeta {
+            &self.meta
+        }
+
+        fn settings_schema(&self) -> sorte_pickers::SettingsSchema {
+            sorte_pickers::SettingsSchema::new(vec![])
+        }
+
+        fn prepare(
+            &mut self,
+            list: &ListView,
+            _settings: &sorte_pickers::PickerSettings,
+            _viewport: Viewport,
+            _assets: &mut Assets,
+        ) -> Result<(), PickerError> {
+            let count = list.entries().len();
+            if count < self.prepare_min {
+                Err(PickerError::EntryCount { count, accepted: self.prepare_min..=*self.meta.entries.end() })
+            } else {
+                Ok(())
+            }
+        }
+
+        fn render_idle(&self, _frame: &mut Frame, _rest: f64, _t: f64) {}
+
+        fn choreograph(&self, _outcome: &Outcome, _req: &SpinRequest, _rng: &mut CosmeticRng) -> Box<dyn Choreography> {
+            unreachable!("stub picker does not spin")
+        }
+    }
+
+    fn stub_3_to_8() -> Box<dyn Picker> {
+        Box::new(StubPicker {
+            meta: sorte_pickers::PickerMeta {
+                id: "stub",
+                name: LocalizedStr::new("Prova", "Stub"),
+                outcome: sorte_pickers::OutcomeKind::Single,
+                entries: 3..=8,
+                supports_images: false,
+            },
+            prepare_min: 0,
+        })
+    }
+
+    fn stub_prepare_min_3() -> Box<dyn Picker> {
+        Box::new(StubPicker {
+            meta: sorte_pickers::PickerMeta {
+                id: "stub",
+                name: LocalizedStr::new("Prova", "Stub"),
+                outcome: sorte_pickers::OutcomeKind::Single,
+                entries: 1..=1000,
+                supports_images: false,
+            },
+            prepare_min: 3,
+        })
+    }
+
+    #[test]
+    fn a_list_below_the_wheels_minimum_reports_too_few_entries() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        let to_hide: Vec<Entry> = ctrl.doc().entries[1..6].to_vec();
+        for e in to_hide {
+            assert!(ctrl.apply_edit(Edit::ReplaceEntry(Entry { enabled: false, ..e })));
+        }
+        assert_eq!(ctrl.spin_block(), Some(SpinBlock::TooFewEntries { visible: 1, min: 2 }));
+        assert!(!ctrl.can_spin());
+
+        ctrl.show_all_entries();
+        assert_eq!(ctrl.spin_block(), None);
+        assert!(ctrl.can_spin());
+    }
+
+    #[test]
+    fn the_too_few_state_names_the_pickers_own_minimum() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = crate::test_support::open_store(&dir);
+        let now = Instant::now();
+        let mut ctrl = AppController::new(
+            ControllerInit {
+                registry: PickerRegistry::with_pickers(vec![stub_3_to_8]),
+                ..crate::test_support::test_init(store)
+            },
+            now,
+        );
+        assert!(ctrl.apply_edit(Edit::SetPicker { picker: "stub".into(), settings: json!({}) }));
+
+        let to_hide: Vec<Entry> = ctrl.doc().entries[2..6].to_vec();
+        for e in to_hide {
+            assert!(ctrl.apply_edit(Edit::ReplaceEntry(Entry { enabled: false, ..e })));
+        }
+        assert_eq!(ctrl.spin_block(), Some(SpinBlock::TooFewEntries { visible: 2, min: 3 }));
+
+        ctrl.show_all_entries();
+        assert!(ctrl.add_entries_from_input("Tacos\nPaella\nRisotto"));
+        assert_eq!(ctrl.spin_block(), Some(SpinBlock::TooManyEntries { visible: 9, max: 8 }));
+    }
+
+    #[test]
+    fn a_prepare_error_reaches_the_ui_state() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let store = crate::test_support::open_store(&dir);
+        let now = Instant::now();
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        let mut ctrl = AppController::new(
+            ControllerInit {
+                registry: PickerRegistry::with_pickers(vec![stub_prepare_min_3]),
+                ..crate::test_support::test_init(store)
+            },
+            now,
+        );
+        assert!(ctrl.apply_edit(Edit::SetPicker { picker: "stub".into(), settings: json!({}) }));
+
+        let to_hide: Vec<Entry> = ctrl.doc().entries[2..6].to_vec();
+        for e in to_hide {
+            assert!(ctrl.apply_edit(Edit::ReplaceEntry(Entry { enabled: false, ..e })));
+        }
+        assert_eq!(ctrl.spin_block(), None);
+
+        let _ = ctrl.step_frame(now, vp, "vello-cpu", false);
+        assert!(ctrl.take_ui_refresh());
+        assert_eq!(ctrl.spin_block(), Some(SpinBlock::TooFewEntries { visible: 2, min: 3 }));
+        assert!(!ctrl.can_spin());
+        assert!(!ctrl.start_spin(None, now));
+
+        let _ = ctrl.step_frame(now, vp, "vello-cpu", false);
+        assert!(!ctrl.take_ui_refresh());
+
+        ctrl.show_all_entries();
+        let _ = ctrl.step_frame(now, vp, "vello-cpu", false);
+        assert!(ctrl.take_ui_refresh());
+        assert_eq!(ctrl.spin_block(), None);
     }
 }

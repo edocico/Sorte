@@ -43,6 +43,7 @@ use crate::controller::{AppController, ControllerInit, PickerFieldKind};
 use crate::fonts::bundled_assets;
 use crate::locale::UiLanguage;
 use crate::notices::{Notice, Reason, Warning};
+use crate::registry::PickerRegistry;
 
 mod slint_ui {
     #![allow(missing_docs, missing_debug_implementations, clippy::all)]
@@ -186,7 +187,10 @@ fn run() -> anyhow::Result<()> {
         let _ = wake_ui.upgrade_in_event_loop(|ui| ui.invoke_io_reports_ready());
     });
     let now = Instant::now();
-    let mut ctrl = AppController::new(ControllerInit { store, startup, audio, assets, io }, now);
+    let mut ctrl = AppController::new(
+        ControllerInit { store, startup, audio, assets, io, registry: PickerRegistry::default() },
+        now,
+    );
     ctrl.set_os_language(locale::os_language());
     if cli.overlay {
         ctrl.set_debug_overlay(true);
@@ -281,12 +285,13 @@ fn setup_winit_gpu_loop(
 
         if c.needs_render(vp) {
             let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true);
+            let refresh = c.take_ui_refresh();
             match stage.render_frame(&frame) {
                 Ok(out) => {
                     if let Ok(img) = slint::Image::try_from(out.texture) {
                         win.set_stage_image(img);
                     }
-                    if arrived {
+                    if arrived || refresh {
                         sync_ui(&win, &c);
                     }
                 }
@@ -339,12 +344,13 @@ fn setup_gpu_notifier(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>) -> any
                     return;
                 }
                 let (frame, arrived) = c.step_frame(Instant::now(), vp, "vello-gpu", true);
+                let refresh = c.take_ui_refresh();
                 match s.render_frame(&frame) {
                     Ok(out) => {
                         if let Ok(img) = slint::Image::try_from(out.texture) {
                             win.set_stage_image(img);
                         }
-                        if arrived {
+                        if arrived || refresh {
                             sync_ui(&win, &c);
                         }
                     }
@@ -401,7 +407,7 @@ fn setup_cpu_timer(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>) -> Timer 
         cpu.borrow_mut().render_into_rgba8(&frame, buf.make_mut_bytes());
         win.set_stage_image(slint::Image::from_rgba8_premultiplied(buf.clone()));
 
-        if arrived {
+        if arrived || c.take_ui_refresh() {
             sync_ui(&win, &c);
         }
     });
@@ -1009,8 +1015,12 @@ fn handle_stage_pointer(
     };
     let mut ctrl = ctrl.borrow_mut();
     ctrl.handle_pointer(ev, now);
-    win.set_hover_label(SharedString::from(ctrl.hover_label().unwrap_or("")));
-    win.set_is_spinning(ctrl.is_spinning());
+    if ctrl.take_ui_refresh() {
+        sync_ui(&win, &ctrl);
+    } else {
+        win.set_hover_label(SharedString::from(ctrl.hover_label().unwrap_or("")));
+        win.set_is_spinning(ctrl.is_spinning());
+    }
     if gpu_active && (ctrl.needs_animation() || ctrl.is_scene_dirty()) {
         win.window().request_redraw();
     }
