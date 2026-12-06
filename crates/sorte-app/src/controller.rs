@@ -28,6 +28,7 @@ use sorte_store::{
 use crate::locale::{UiLanguage, resolve_language};
 use crate::notices::{Notice, Notices, Reason, Warning, startup_warnings};
 use crate::registry::PickerRegistry;
+use crate::stop_splice::StopSplice;
 use crate::undo::UndoHistory;
 
 /// Default titles and items sourced from the active UI language when seeding new lists.
@@ -130,6 +131,8 @@ struct ActiveSpin {
     w0_wall: Instant,
     origin_clock_t: Option<f64>,
     last_t: Option<f64>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    stop_at: Option<f64>,
 }
 
 /// Live drag preview kept out of `ListDoc`, `UndoHistory`, and autosave until slider release.
@@ -858,7 +861,8 @@ impl AppController {
         self.audio.begin_spin();
         self.audio.schedule_spin_events(w0, now, choreo.events(), &self.doc.settings.sounds, fling.unwrap_or(0.0));
 
-        self.active_spin = Some(ActiveSpin { choreo, outcome, w0_wall: w0, origin_clock_t: None, last_t: None });
+        self.active_spin =
+            Some(ActiveSpin { choreo, outcome, w0_wall: w0, origin_clock_t: None, last_t: None, stop_at: None });
         self.hover_label = None;
         self.scene_dirty = true;
         true
@@ -866,18 +870,26 @@ impl AppController {
 
     /// Accelerates an active spin toward a quick settle on the exact same outcome (`F7` / Stop button).
     pub fn stop_spin(&mut self, now: Instant) -> bool {
-        let Some(active) = &mut self.active_spin else {
+        let Some(mut active) = self.active_spin.take() else {
             return false;
         };
-        let elapsed = secs_between(active.w0_wall, now).max(0.0);
-        let Some(replanned) = active.choreo.replan_stop(elapsed) else {
-            return false;
+        self.audio.poll_sync(now);
+        let lead = self.audio.preroll_s(self.ui_delay_s());
+        let switch_at = (secs_between(active.w0_wall, now) + lead).max(0.0);
+        let splice = match StopSplice::try_new(active.choreo, switch_at) {
+            Ok(splice) => splice,
+            Err(draw) => {
+                active.choreo = draw;
+                self.active_spin = Some(active);
+                return false;
+            }
         };
-        active.choreo = replanned;
-        active.w0_wall = now;
-        active.origin_clock_t = None;
-        active.last_t = None;
-        self.audio.on_manual_stop(active.choreo.events(), &self.doc.settings.sounds, now, now);
+        let at = splice.at();
+        let keep = splice.keep();
+        active.choreo = Box::new(splice);
+        active.stop_at = Some(at);
+        self.audio.on_manual_stop(active.choreo.events(), keep, at, &self.doc.settings.sounds, active.w0_wall, now);
+        self.active_spin = Some(active);
         self.scene_dirty = true;
         true
     }
@@ -2264,5 +2276,81 @@ mod tests {
 
         assert!(arrived, "spin should arrive within 1000 frames");
         assert_eq!(ctrl.pending_result().expect("pending result").winner_text, drawn_text);
+    }
+
+    #[test]
+    fn manual_stop_switches_one_lead_ahead_without_restarting_time() {
+        let (_dir, mut ctrl, start) = test_controller();
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        ctrl.set_nominal_hz(60.0);
+        assert!(ctrl.set_spin_duration(2));
+        let _ = ctrl.step_frame(start, vp, "vello-cpu", false);
+
+        let press = start + Duration::from_millis(100);
+        assert!(ctrl.start_spin(None, press));
+        let w0 = ctrl.active_spin.as_ref().expect("active spin").w0_wall;
+        let drawn = ctrl.active_spin.as_ref().expect("active spin").outcome.selected;
+
+        for k in 0..=40 {
+            let now = press + Duration::from_secs_f64(f64::from(k) / 60.0);
+            let _ = ctrl.step_frame(now, vp, "vello-cpu", false);
+        }
+        let t_40 = ctrl.active_spin.as_ref().expect("active spin").last_t.expect("past pre-roll");
+
+        let stop_now = press + Duration::from_secs_f64(40.0 / 60.0) + Duration::from_millis(5);
+        assert!(ctrl.stop_spin(stop_now));
+        let stop_at = ctrl.active_spin.as_ref().expect("active spin").stop_at.expect("stop_at set");
+        assert!((stop_at - (secs_between(w0, stop_now) + 0.060)).abs() < 1e-6);
+
+        let next_now = press + Duration::from_secs_f64(41.0 / 60.0);
+        let _ = ctrl.step_frame(next_now, vp, "vello-cpu", false);
+        let t_41 = ctrl.active_spin.as_ref().expect("active spin").last_t.expect("t_41");
+        assert!((t_41 - t_40 - 1.0 / 60.0).abs() < 1e-6, "time jumped: {t_40} -> {t_41}");
+
+        let mut arrived = false;
+        let mut arrived_t = 0.0;
+        for k in 42..=200 {
+            let now = press + Duration::from_secs_f64(f64::from(k) / 60.0);
+            let (_frame, done) = ctrl.step_frame(now, vp, "vello-cpu", false);
+            if done {
+                arrived = true;
+                arrived_t = secs_between(w0, now);
+                break;
+            }
+        }
+        assert!(arrived);
+        assert!(arrived_t <= 2.0 + 1.0 / 60.0 + 1e-6, "arrived_t {arrived_t}");
+        assert_eq!(ctrl.pending_result().expect("pending result").outcome.selected, drawn);
+    }
+
+    #[test]
+    fn manual_stop_during_the_preroll_lands_on_the_same_outcome() {
+        let (_dir, mut ctrl, start) = test_controller();
+        let vp = Viewport { width: 800, height: 600, scale: 1.0 };
+        ctrl.set_nominal_hz(60.0);
+        assert_eq!(ctrl.doc().settings.spin_duration_secs, 8);
+        let _ = ctrl.step_frame(start, vp, "vello-cpu", false);
+
+        let press = start + Duration::from_millis(100);
+        assert!(ctrl.start_spin(None, press));
+        let w0 = ctrl.active_spin.as_ref().expect("active spin").w0_wall;
+        let drawn = ctrl.active_spin.as_ref().expect("active spin").outcome.selected;
+
+        let _ = ctrl.stop_spin(press + Duration::from_millis(10));
+
+        let mut arrived = false;
+        let mut arrived_t = 0.0;
+        for k in 0..=600 {
+            let now = press + Duration::from_secs_f64(f64::from(k) / 60.0);
+            let (_frame, done) = ctrl.step_frame(now, vp, "vello-cpu", false);
+            if done {
+                arrived = true;
+                arrived_t = secs_between(w0, now);
+                break;
+            }
+        }
+        assert!(arrived);
+        assert!(arrived_t <= 8.0 + 1.0 / 60.0 + 1e-6, "arrived_t {arrived_t}");
+        assert_eq!(ctrl.pending_result().expect("pending result").outcome.selected, drawn);
     }
 }

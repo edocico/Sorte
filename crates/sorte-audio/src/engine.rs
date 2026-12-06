@@ -350,11 +350,42 @@ impl AudioEngine {
         self.lookahead.rewind(usize::MAX);
     }
 
-    /// Cancels old future events and re-schedules from `new_events` anchored at `w0_wall`.
-    pub fn on_manual_stop(&mut self, new_events: &[TimedEvent], sounds: &Sounds, now: Instant, w0_wall: Instant) {
-        self.cancel_all_future();
-        self.lookahead.rewind(0);
-        self.schedule_spin_events(w0_wall, now, new_events, sounds, 0.0);
+    fn cancel_from(&mut self, from_ms: f64) {
+        let zero_tween = Tween { duration: Duration::ZERO, ..Default::default() };
+        for item in &mut self.queued {
+            if item.target_clock_ms >= from_ms {
+                item.handle.stop(zero_tween);
+            }
+        }
+        if let Some(mut rh) = self.ratchet_handle.take() {
+            rh.stop(Tween {
+                start_time: self.clock_time(from_ms),
+                duration: Duration::from_millis(20),
+                easing: Easing::Linear,
+            });
+        }
+    }
+
+    /// Cancels old future events at/after the splice point and schedules remaining sounds on the same clock origin.
+    pub fn on_manual_stop(
+        &mut self,
+        events: &[TimedEvent],
+        keep: usize,
+        at: f64,
+        sounds: &Sounds,
+        w0_wall: Instant,
+        now: Instant,
+    ) {
+        if let Some(map) = self.clock_map() {
+            let w0_s = w0_wall.saturating_duration_since(self.origin).as_secs_f64();
+            let switch_ms = map.target_ms(w0_s + at);
+            self.cancel_from(switch_ms);
+            self.lookahead.rewind(keep);
+            self.schedule_spin_events(w0_wall, now, events, sounds, 0.0);
+        } else {
+            self.cancel_all_future();
+            self.lookahead.rewind(keep);
+        }
     }
 
     /// Looks ahead from `now` and schedules upcoming events on Kira's audio clock.
@@ -523,10 +554,18 @@ impl AudioController {
         }
     }
 
-    /// Cancels future scheduled spin events and transitions smoothly onto `new_events`.
-    pub fn on_manual_stop(&mut self, new_events: &[TimedEvent], sounds: &Sounds, now: Instant, w0_wall: Instant) {
+    /// Cancels future scheduled spin events at the splice point and transitions smoothly onto the spliced tail.
+    pub fn on_manual_stop(
+        &mut self,
+        events: &[TimedEvent],
+        keep: usize,
+        at: f64,
+        sounds: &Sounds,
+        w0_wall: Instant,
+        now: Instant,
+    ) {
         if let Some(engine) = &mut self.engine {
-            engine.on_manual_stop(new_events, sounds, now, w0_wall);
+            engine.on_manual_stop(events, keep, at, sounds, w0_wall, now);
         }
     }
 

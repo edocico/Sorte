@@ -383,4 +383,47 @@ mod tests {
         // Each event's slot is its own, so a repeated time would be an event queued twice.
         assert!(played.windows(2).all(|pair| pair[0] < pair[1]), "{played:?}");
     }
+
+    #[test]
+    fn replanned_events_one_lead_after_the_press_are_schedulable() {
+        let map = press_map();
+        let now_s = 10.004;
+        let w0_s = now_s - 1.0;
+
+        let mut draw = vec![event(0.0, EventKind::Start)];
+        draw.extend((0..149).map(|k| tick(0.010 + 0.020 * f64::from(k))));
+        draw.push(event(3.0, EventKind::Arrive));
+
+        let mut lookahead = Lookahead::default();
+        let _ = lookahead.plan(&map, w0_s, now_s, &draw, &Sounds::default(), &mut Vec::new());
+        assert!(lookahead.next > 54);
+
+        let lead = recommended_preroll_s(512.0 / 48_000.0, 0.032, 0.012);
+        let at = 1.0 + lead;
+        let keep = draw.partition_point(|e| e.t < at);
+        assert_eq!(keep, 54);
+
+        let mut spliced = draw[..keep].to_vec();
+        spliced.extend((0..10).map(|k| tick(at + 0.004 + 0.050 * f64::from(k))));
+        spliced.push(event(at + 0.6, EventKind::Arrive));
+
+        lookahead.rewind(keep);
+        let mut cues = Vec::new();
+        let late = lookahead.plan(&map, w0_s, now_s, &spliced, &Sounds::default(), &mut cues);
+        assert_eq!(late, 0);
+        let tick_cues: Vec<f64> = cues.iter().filter(|c| matches!(c, Cue::Tick { .. })).map(at_ms).collect();
+        assert_eq!(tick_cues.len(), 3);
+        for cue_ms in tick_cues {
+            assert!(cue_ms >= map.target_ms(w0_s + at));
+            assert!(cue_ms > map.late_cutoff_ms());
+        }
+
+        // Switching right at the press (at = 1.0, keep = 51) drops the first replan tick as late.
+        let mut press_spliced = draw[..51].to_vec();
+        press_spliced.extend((0..10).map(|k| tick(1.0 + 0.004 + 0.050 * f64::from(k))));
+        press_spliced.push(event(1.6, EventKind::Arrive));
+        lookahead.rewind(51);
+        let press_late = lookahead.plan(&map, w0_s, now_s, &press_spliced, &Sounds::default(), &mut Vec::new());
+        assert_eq!(press_late, 1);
+    }
 }

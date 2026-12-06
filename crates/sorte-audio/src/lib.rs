@@ -95,7 +95,7 @@ mod tests {
         ctrl.set_trim_ms(12.0);
         ctrl.begin_spin();
         ctrl.schedule_spin_events(now, now, &events, &Sounds::default(), 10.0);
-        ctrl.on_manual_stop(&events[1..], &Sounds::default(), now, now);
+        ctrl.on_manual_stop(&events, 1, 0.1, &Sounds::default(), now, now);
         ctrl.cancel_all_future();
     }
 }

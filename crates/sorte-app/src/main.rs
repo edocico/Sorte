@@ -8,6 +8,7 @@ mod locale;
 mod models;
 mod notices;
 mod registry;
+mod stop_splice;
 #[cfg(test)]
 mod test_support;
 #[cfg(test)]
