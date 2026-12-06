@@ -132,6 +132,10 @@ Su macOS Slint 1.18 aggiunge sempre un menu dell'app fisso (Informazioni standar
 
 Gli errori e gli avvisi non bloccanti (file di lista saltati o messi da parte, preferenze reimpostate o illeggibili, errori di salvataggio, limiti di voci del picker) usano un'unica superficie a comparsa sovrapposta in alto a destra sulla scena (`notices` / `NoticeBanner`). Rust passa solo dati tipizzati (`Notice`: tipo di avviso, conteggio, percorso, soggetto e motivo I/O); Slint compone e traduce ogni frase con `@tr(...)` (con voci nel catalogo `.po` nello stesso commit). Chiudere un avviso con il pulsante dedicato restituisce il focus della tastiera alle scorciatoie.
 
+**Contenuti predefiniti nella lingua dell'interfaccia**
+
+La lista iniziale, i testi predefiniti di una nuova lista e il suffisso delle copie nascono da `@tr(...)` in Slint nella lingua attiva dell'interfaccia; una volta salvati diventano dati dell'utente e non vengono mai ri-tradotti al cambio di lingua.
+
 **Scorciatoie** (su macOS Cmd al posto di Ctrl)
 
 | Tasto | Azione |

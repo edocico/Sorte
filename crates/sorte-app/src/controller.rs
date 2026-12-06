@@ -30,7 +30,18 @@ use crate::notices::{Notice, Notices, Reason, Warning, startup_warnings};
 use crate::registry::PickerRegistry;
 use crate::undo::UndoHistory;
 
-const STARTER_ITEMS: [&str; 6] = ["Pizza", "Sushi", "Pasta", "Hamburger", "Insalata", "Ramen"];
+/// Default titles and items sourced from the active UI language when seeding new lists.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListSeeds {
+    /// Title for the first-launch or last-deleted starter list.
+    pub starter_title: String,
+    /// Entries for the starter list.
+    pub starter_items: Vec<String>,
+    /// Default title when creating a new blank list.
+    pub new_list_title: String,
+    /// Default placeholder entries when creating a new list.
+    pub new_list_items: Vec<String>,
+}
 
 /// Result of pressing Spin when a draw succeeds, held until user closes the result overlay.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -142,6 +153,8 @@ pub struct ControllerInit {
     pub io: IoChannel,
     /// Available picker implementations.
     pub registry: PickerRegistry,
+    /// Localized default titles and entries for newly created lists.
+    pub seeds: ListSeeds,
 }
 
 /// Controller owning application state, persistence, audio, and picker lifecycle.
@@ -153,6 +166,7 @@ pub struct AppController {
     persist_settings: bool,
     /// The OS's language, which the "System" language preference follows.
     os_language: UiLanguage,
+    seeds: ListSeeds,
     summaries: ListSummaries,
     doc: ListDoc,
     history: UndoHistory,
@@ -185,7 +199,7 @@ pub struct AppController {
 impl AppController {
     /// Builds the controller from startup recovery results, never failing on corrupt files or read-only storage.
     pub fn new(init: ControllerInit, now: Instant) -> Self {
-        let ControllerInit { store, startup, audio, assets, io, registry } = init;
+        let ControllerInit { store, startup, audio, assets, io, registry, seeds } = init;
         let mut app_settings = startup.settings.clone();
         let persist_settings = startup.settings_issue.as_ref().is_none_or(SettingsIssue::allows_saving);
 
@@ -205,7 +219,7 @@ impl AppController {
         {
             loaded
         } else {
-            let starter = starter_list();
+            let starter = starter_list(&seeds);
             autosave.schedule_list(starter.clone());
             starter
         };
@@ -223,6 +237,7 @@ impl AppController {
             app_settings,
             persist_settings,
             os_language: UiLanguage::En,
+            seeds,
             summaries,
             doc,
             history: UndoHistory::default(),
@@ -949,7 +964,12 @@ impl AppController {
         }
     }
 
-    /// Creates, saves, and activates a new list with 2 placeholder entries.
+    /// Updates localized defaults used when creating a new list or falling back to a starter.
+    pub fn set_list_seeds(&mut self, seeds: ListSeeds) {
+        self.seeds = seeds;
+    }
+
+    /// Creates, saves, and activates a new list with placeholder entries.
     pub fn create_new_list(&mut self, title: String, now: Instant) -> Result<(), StoreError> {
         if self.is_spinning() {
             return Ok(());
@@ -957,24 +977,25 @@ impl AppController {
         self.flush_storage()?;
         let normalized = single_line(&title);
         let clean = normalized.trim();
-        let mut doc = ListDoc::new(if clean.is_empty() { "Nuova lista" } else { clean });
-        doc.entries.push(Entry::new("Opzione 1"));
-        doc.entries.push(Entry::new("Opzione 2"));
+        let mut doc = ListDoc::new(if clean.is_empty() { self.seeds.new_list_title.as_str() } else { clean });
+        doc.entries = self.seeds.new_list_items.iter().map(|item| Entry::new(item.as_str())).collect();
         self.autosave.schedule_list(doc.clone());
         self.set_active_doc(doc, now);
         Ok(())
     }
 
     /// Duplicates the active list under a fresh UUID and activates the copy.
-    pub fn duplicate_current_list(&mut self, now: Instant) -> Result<(), StoreError> {
+    pub fn duplicate_current_list(&mut self, title: String, now: Instant) -> Result<(), StoreError> {
         if self.is_spinning() {
             return Ok(());
         }
         self.flush_storage()?;
         let ts = Utc::now();
+        let normalized = single_line(&title);
+        let clean = normalized.trim();
         let mut copy = self.doc.clone();
         copy.id = ListId::random();
-        copy.title = format!("{} (copia)", self.doc.title);
+        copy.title = if clean.is_empty() { self.doc.title.clone() } else { clean.to_owned() };
         copy.created_at = ts;
         copy.updated_at = ts;
         self.autosave.schedule_list(copy.clone());
@@ -1001,7 +1022,7 @@ impl AppController {
             {
                 self.set_active_doc(next, now);
             } else {
-                let starter = starter_list();
+                let starter = starter_list(&self.seeds);
                 self.autosave.schedule_list(starter.clone());
                 self.set_active_doc(starter, now);
             }
@@ -1261,9 +1282,9 @@ fn single_line(text: &str) -> String {
     text.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
 
-fn starter_list() -> ListDoc {
-    let mut doc = ListDoc::new("Pranzo");
-    doc.entries = STARTER_ITEMS.into_iter().map(Entry::new).collect();
+fn starter_list(seeds: &ListSeeds) -> ListDoc {
+    let mut doc = ListDoc::new(seeds.starter_title.as_str());
+    doc.entries = seeds.starter_items.iter().map(|item| Entry::new(item.as_str())).collect();
     doc
 }
 
@@ -1357,7 +1378,7 @@ mod tests {
         let (_dir, mut ctrl, now) = test_controller();
         let first_id = ctrl.doc().id;
 
-        ctrl.duplicate_current_list(now).expect("duplicate");
+        ctrl.duplicate_current_list("Pranzo (copia)".into(), now).expect("duplicate");
         assert_ne!(ctrl.doc().id, first_id);
         assert_eq!(ctrl.summaries().len(), 2);
 
@@ -2120,5 +2141,33 @@ mod tests {
         assert!(!after[0].enabled);
         assert_eq!(after[0].entries, 2..=1000);
         assert_eq!(after[0].name, name);
+    }
+
+    #[test]
+    fn new_lists_use_the_seeds_of_the_interface_language() {
+        let (_dir, mut ctrl, now) = test_controller();
+        assert_eq!(ctrl.doc().title, "Pranzo");
+        assert_eq!(
+            ctrl.doc().entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(),
+            ["Pizza", "Sushi", "Pasta", "Hamburger", "Insalata", "Ramen"]
+        );
+
+        ctrl.set_list_seeds(crate::test_support::english_seeds());
+        ctrl.create_new_list("  ".into(), now).expect("create blank list");
+        assert_eq!(ctrl.doc().title, "New list");
+        assert_eq!(ctrl.doc().entries.iter().map(|e| e.text.as_str()).collect::<Vec<_>>(), ["Option 1", "Option 2"]);
+
+        let new_id = ctrl.doc().id;
+        ctrl.duplicate_current_list("New list (copy)".into(), now).expect("duplicate");
+        assert_ne!(ctrl.doc().id, new_id);
+        assert_eq!(ctrl.doc().title, "New list (copy)");
+
+        let ids: Vec<ListId> = ctrl.summaries().iter().map(|s| s.id).collect();
+        for id in ids {
+            ctrl.delete_list(id, now).expect("delete");
+        }
+        assert_eq!(ctrl.doc().title, "Lunch");
+        assert_eq!(ctrl.doc().entries.len(), 6);
+        assert_eq!(ctrl.doc().entries[5].text, "Ramen");
     }
 }

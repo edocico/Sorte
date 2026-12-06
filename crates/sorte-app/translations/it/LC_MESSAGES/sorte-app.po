@@ -243,3 +243,33 @@ msgstr "Nascoste uguali"
 
 msgid "Needs {0}–{1} entries"
 msgstr "Richiede {0}–{1} voci"
+
+msgid "Lunch"
+msgstr "Pranzo"
+
+msgid "Pizza"
+msgstr "Pizza"
+
+msgid "Sushi"
+msgstr "Sushi"
+
+msgid "Pasta"
+msgstr "Pasta"
+
+msgid "Burger"
+msgstr "Hamburger"
+
+msgid "Salad"
+msgstr "Insalata"
+
+msgid "Ramen"
+msgstr "Ramen"
+
+msgid "New list"
+msgstr "Nuova lista"
+
+msgid "Option {}"
+msgstr "Opzione {}"
+
+msgid "{} (copy)"
+msgstr "{} (copia)"

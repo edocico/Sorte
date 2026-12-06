@@ -13,7 +13,7 @@ use sorte_audio::AudioController;
 use sorte_store::{AppPaths, IoChannel, Store};
 use tempfile::TempDir;
 
-use crate::controller::{AppController, ControllerInit};
+use crate::controller::{AppController, ControllerInit, ListSeeds};
 use crate::fonts::bundled_assets;
 use crate::notices::Warning;
 use crate::registry::PickerRegistry;
@@ -28,6 +28,29 @@ pub(crate) fn open_store(dir: &TempDir) -> Store {
     Store::open(AppPaths::with_dirs(dir.path().join("cfg"), dir.path().join("data"))).expect("open store")
 }
 
+/// Italian default list seeds matching the legacy hardcoded starter content for existing tests.
+pub(crate) fn italian_seeds() -> ListSeeds {
+    ListSeeds {
+        starter_title: "Pranzo".to_owned(),
+        starter_items: ["Pizza", "Sushi", "Pasta", "Hamburger", "Insalata", "Ramen"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        new_list_title: "Nuova lista".to_owned(),
+        new_list_items: ["Opzione 1", "Opzione 2"].into_iter().map(str::to_owned).collect(),
+    }
+}
+
+/// English default list seeds matching `SeedText` under the English source catalogue.
+pub(crate) fn english_seeds() -> ListSeeds {
+    ListSeeds {
+        starter_title: "Lunch".to_owned(),
+        starter_items: ["Pizza", "Sushi", "Pasta", "Burger", "Salad", "Ramen"].into_iter().map(str::to_owned).collect(),
+        new_list_title: "New list".to_owned(),
+        new_list_items: ["Option 1", "Option 2"].into_iter().map(str::to_owned).collect(),
+    }
+}
+
 /// Builds a [`ControllerInit`] from `store` with startup recovery at [`fixed_now`].
 pub(crate) fn test_init(store: Store) -> ControllerInit {
     let startup = store.load_at_startup(fixed_now(), None);
@@ -39,6 +62,7 @@ pub(crate) fn test_init(store: Store) -> ControllerInit {
         assets,
         io: IoChannel::new(|| {}),
         registry: PickerRegistry::default(),
+        seeds: italian_seeds(),
     }
 }
 

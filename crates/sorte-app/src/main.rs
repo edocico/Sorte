@@ -39,7 +39,7 @@ use sorte_pickers::{PointerEvent, PointerPhase, Viewport};
 use sorte_stage::{CpuStage, GpuConfig, StageConfig, VelloStage, init_gpu};
 use sorte_store::{IoChannel, Language, Store, ThemeMode};
 
-use crate::controller::{AppController, ControllerInit, PickerFieldKind, SpinBlock};
+use crate::controller::{AppController, ControllerInit, ListSeeds, PickerFieldKind, SpinBlock};
 use crate::fonts::bundled_assets;
 use crate::notices::{Notice, Reason, Warning};
 use crate::registry::PickerRegistry;
@@ -179,18 +179,23 @@ fn run() -> anyhow::Result<()> {
         eprintln!("audio unavailable ({err}); continuing muted");
     }
 
+    let os_lang = locale::os_language();
+    let initial_lang = locale::resolve_language(startup.settings.language, os_lang);
+
     let assets = bundled_assets().context("load bundled fonts")?;
     let ui = MainWindow::new().context("create Slint MainWindow")?;
+    let _ = slint::select_bundled_translation(initial_lang.bundle_name());
+    let seeds = list_seeds(&ui);
     let wake_ui = ui.as_weak();
     let io = IoChannel::new(move || {
         let _ = wake_ui.upgrade_in_event_loop(|ui| ui.invoke_io_reports_ready());
     });
     let now = Instant::now();
     let mut ctrl = AppController::new(
-        ControllerInit { store, startup, audio, assets, io, registry: PickerRegistry::default() },
+        ControllerInit { store, startup, audio, assets, io, registry: PickerRegistry::default(), seeds },
         now,
     );
-    ctrl.set_os_language(locale::os_language());
+    ctrl.set_os_language(os_lang);
     if cli.overlay {
         ctrl.set_debug_overlay(true);
     }
@@ -843,7 +848,8 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         ui.on_duplicate_list(move || {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if let Err(err) = ctrl.duplicate_current_list(Instant::now()) {
+            let title = win.global::<SeedText>().invoke_copy_title(SharedString::from(ctrl.doc().title.as_str()));
+            if let Err(err) = ctrl.duplicate_current_list(title.into(), Instant::now()) {
                 eprintln!("duplicate_list failed: {err}");
             }
             sync_ui(&win, &ctrl);
@@ -899,6 +905,7 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
             let mut ctrl = c.borrow_mut();
             ctrl.set_pref_language(lang);
             sync_ui(&win, &ctrl);
+            ctrl.set_list_seeds(list_seeds(&win));
         });
     }
 
@@ -1016,6 +1023,16 @@ fn handle_stage_pointer(
     }
     if gpu_active && (ctrl.needs_animation() || ctrl.is_scene_dirty()) {
         win.window().request_redraw();
+    }
+}
+
+fn list_seeds(ui: &MainWindow) -> ListSeeds {
+    let seed = ui.global::<SeedText>();
+    ListSeeds {
+        starter_title: seed.get_starter_title().to_string(),
+        starter_items: seed.get_starter_items().iter().map(|s| s.to_string()).collect(),
+        new_list_title: seed.get_new_list_title().to_string(),
+        new_list_items: seed.get_new_list_items().iter().map(|s| s.to_string()).collect(),
     }
 }
 

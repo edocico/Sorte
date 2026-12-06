@@ -126,6 +126,23 @@ export global Tokens {
     out property <color> notice-text: is-dark ? #ffe2b3 : #4a3000;
 }
 
+export global SeedText {
+    out property <string> starter-title: @tr("Lunch");
+    out property <[string]> starter-items: [
+        @tr("Pizza"),
+        @tr("Sushi"),
+        @tr("Pasta"),
+        @tr("Burger"),
+        @tr("Salad"),
+        @tr("Ramen"),
+    ];
+    out property <string> new-list-title: @tr("New list");
+    out property <[string]> new-list-items: [@tr("Option {}", 1), @tr("Option {}", 2)];
+    public pure function copy-title(title: string) -> string {
+        return @tr("{} (copy)", title);
+    }
+}
+
 component NoticeBanner inherits Rectangle {
     in property <NoticeRow> notice;
     callback dismiss();
@@ -257,7 +274,7 @@ export component MainWindow inherits Window {
     out property <int> scene-px-h: max(1, round(stage-area.height / 1phx));
 
     // Top bar & draw state
-    in-out property <string> list-title: "Pranzo";
+    in-out property <string> list-title: "";
     in property <bool> can-spin: true;
     in property <bool> is-spinning: false;
     in property <bool> can-undo: false;

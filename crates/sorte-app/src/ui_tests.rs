@@ -19,7 +19,7 @@ use tempfile::TempDir;
 
 use crate::controller::AppController;
 use crate::locale::UiLanguage;
-use crate::slint_ui::{EntryRow, IoReason, MainWindow, NoticeKind, NoticeRow, PickerOption, Tokens};
+use crate::slint_ui::{EntryRow, IoReason, MainWindow, NoticeKind, NoticeRow, PickerOption, SeedText, Tokens};
 use crate::{sync_ui, test_support, wire_callbacks};
 
 thread_local! {
@@ -1096,4 +1096,17 @@ fn a_disabled_picker_shows_its_range_in_the_ui_language() {
     slint::select_bundled_translation(UiLanguage::It.bundle_name()).expect("select it");
     settle();
     assert_eq!(ElementHandle::find_by_accessible_label(&w.ui, "Richiede 3–8 voci").count(), 1);
+}
+
+#[test]
+fn seed_text_follows_the_selected_language() {
+    let ui = test_window();
+
+    slint::select_bundled_translation(UiLanguage::It.bundle_name()).expect("select it");
+    assert_eq!(crate::list_seeds(&ui), test_support::italian_seeds());
+    assert_eq!(ui.global::<SeedText>().invoke_copy_title("Cena".into()), "Cena (copia)");
+
+    slint::select_bundled_translation(UiLanguage::En.bundle_name()).expect("select en");
+    assert_eq!(crate::list_seeds(&ui), test_support::english_seeds());
+    assert_eq!(ui.global::<SeedText>().invoke_copy_title("Cena".into()), "Cena (copy)");
 }
