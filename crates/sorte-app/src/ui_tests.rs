@@ -19,7 +19,7 @@ use tempfile::TempDir;
 
 use crate::controller::AppController;
 use crate::locale::UiLanguage;
-use crate::slint_ui::{EntryRow, IoReason, MainWindow, NoticeKind, NoticeRow, Tokens};
+use crate::slint_ui::{EntryRow, IoReason, MainWindow, NoticeKind, NoticeRow, PickerOption, Tokens};
 use crate::{sync_ui, test_support, wire_callbacks};
 
 thread_local! {
@@ -1075,4 +1075,25 @@ fn the_banner_names_the_minimum_in_both_languages() {
     for text in ["At least 2 active entries required", "Servono almeno 2 voci attive", "Serve almeno 1 voce attiva"] {
         assert_eq!(ElementHandle::find_by_accessible_label(&w.ui, text).count(), 0, "{text:?} should clear");
     }
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn a_disabled_picker_shows_its_range_in_the_ui_language() {
+    let w = wired_window();
+    w.ui.set_active_tab(1);
+    w.ui.set_pickers(ModelRc::new(VecModel::from(vec![PickerOption {
+        id: "stub".into(),
+        name: "Stub".into(),
+        enabled: false,
+        min_entries: 3,
+        max_entries: 8,
+        active: false,
+    }])));
+    settle();
+    assert_eq!(ElementHandle::find_by_accessible_label(&w.ui, "Needs 3–8 entries").count(), 1);
+
+    slint::select_bundled_translation(UiLanguage::It.bundle_name()).expect("select it");
+    settle();
+    assert_eq!(ElementHandle::find_by_accessible_label(&w.ui, "Richiede 3–8 voci").count(), 1);
 }

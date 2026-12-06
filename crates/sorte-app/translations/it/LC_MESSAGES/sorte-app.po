@@ -87,9 +87,6 @@ msgstr "Click tacche"
 msgid "Arrival chime"
 msgstr "Suono arrivo"
 
-msgid "{} draws recorded"
-msgstr "{} estrazioni"
-
 msgid "Clear"
 msgstr "Svuota"
 
@@ -229,3 +226,20 @@ msgstr[1] "Al massimo {n} voci attive"
 
 msgid "This picker can't use this list"
 msgstr "Questo picker non può usare questa lista"
+
+msgid "Active entries: {0} of {1}"
+msgstr "Voci attive: {0} su {1}"
+
+msgid "{n} draw recorded"
+msgid_plural "{n} draws recorded"
+msgstr[0] "{n} estrazione registrata"
+msgstr[1] "{n} estrazioni registrate"
+
+msgid "Hidden"
+msgstr "Nascosta"
+
+msgid "Hid matches"
+msgstr "Nascoste uguali"
+
+msgid "Needs {0}–{1} entries"
+msgstr "Richiede {0}–{1} voci"

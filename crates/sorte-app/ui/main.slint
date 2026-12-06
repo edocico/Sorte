@@ -23,8 +23,7 @@ export struct EntryRow {
 export struct HistoryRow {
     text: string,
     time-label: string,
-    action-label: string,
-    picker-label: string,
+    action: int,
 }
 
 export struct ListRow {
@@ -38,7 +37,8 @@ export struct PickerOption {
     id: string,
     name: string,
     enabled: bool,
-    reason: string,
+    min-entries: int,
+    max-entries: int,
     active: bool,
 }
 
@@ -270,7 +270,8 @@ export component MainWindow inherits Window {
     in-out property <int> active-tab: 0;
     in-out property <string> new-entry-text: "";
     private property <int> add-field-lines: line-count(root.new-entry-text);
-    in property <string> entries-summary: "";
+    in property <int> entry-count: 0;
+    in property <int> active-entry-count: 0;
 
     pure function line-count(text: string) -> int {
         let lf = text.replace-all("\u{d}\n", "\n").replace-all("\u{d}", "\n");
@@ -757,7 +758,7 @@ export component MainWindow inherits Window {
                             }
 
                             Text {
-                                text: root.entries-summary;
+                                text: @tr("Active entries: {0} of {1}", root.active-entry-count, root.entry-count);
                                 color: Tokens.text-muted;
                                 font-size: 12px;
                             }
@@ -938,7 +939,7 @@ export component MainWindow inherits Window {
                                         clicked => { root.select-picker(p.id); }
                                     }
                                     if !p.enabled: Text {
-                                        text: p.reason;
+                                        text: @tr("Needs {0}–{1} entries", p.min-entries, p.max-entries);
                                         color: Tokens.text-muted;
                                         font-size: 10px;
                                         horizontal-alignment: center;
@@ -1055,7 +1056,7 @@ export component MainWindow inherits Window {
                             HorizontalLayout {
                                 alignment: space-between;
                                 Text {
-                                    text: @tr("{} draws recorded", root.history.length);
+                                    text: @tr("{n} draw recorded" | "{n} draws recorded" % root.history.length);
                                     color: Tokens.text-muted;
                                     font-size: 12px;
                                     vertical-alignment: center;
@@ -1085,7 +1086,7 @@ export component MainWindow inherits Window {
                                             font-weight: 700;
                                         }
                                         Text {
-                                            text: h.time-label + " · " + h.action-label;
+                                            text: h.time-label + " · " + (h.action == 1 ? @tr("Hidden") : (h.action == 2 ? @tr("Hid matches") : (h.action == 3 ? "+1" : @tr("Done"))));
                                             color: Tokens.text-muted;
                                             font-size: 11px;
                                         }

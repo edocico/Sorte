@@ -77,9 +77,20 @@ pub fn os_language() -> UiLanguage {
     language_from_locales(sys_locale::get_locales())
 }
 
+/// Formats a UTC timestamp in `tz` for the draw-history panel.
+pub fn history_time_label<Tz>(at: chrono::DateTime<chrono::Utc>, tz: &Tz) -> String
+where
+    Tz: chrono::TimeZone,
+    Tz::Offset: std::fmt::Display,
+{
+    at.with_timezone(tz).format("%Y-%m-%d %H:%M").to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+
+    use chrono::{FixedOffset, TimeZone, Utc};
 
     use super::*;
 
@@ -126,5 +137,16 @@ mod tests {
         assert_eq!(UiLanguage::It.picker_language(), sorte_pickers::Language::Italian);
         assert_eq!(UiLanguage::En.picker_language(), sorte_pickers::Language::English);
         assert_eq!(UiLanguage::default(), UiLanguage::En);
+    }
+
+    #[test]
+    fn history_time_label_uses_the_given_time_zone() {
+        let at = Utc.with_ymd_and_hms(2026, 12, 5, 14, 30, 0).unwrap();
+        assert_eq!(history_time_label(at, &FixedOffset::east_opt(3600).unwrap()), "2026-12-05 15:30");
+        assert_eq!(history_time_label(at, &Utc), "2026-12-05 14:30");
+        assert_eq!(history_time_label(at, &FixedOffset::west_opt(5 * 3600).unwrap()), "2026-12-05 09:30");
+
+        let rollover = Utc.with_ymd_and_hms(2026, 12, 31, 20, 0, 0).unwrap();
+        assert_eq!(history_time_label(rollover, &FixedOffset::east_opt(10 * 3600).unwrap()), "2027-01-01 06:00");
     }
 }

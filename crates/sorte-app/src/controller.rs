@@ -2,6 +2,7 @@
 //! `sorte-pickers` (via `PickerRegistry`), `sorte-anim::FrameClock`, and `sorte-audio`.
 
 use std::borrow::Cow;
+use std::ops::RangeInclusive;
 use std::sync::mpsc;
 use std::time::Instant;
 
@@ -83,8 +84,8 @@ pub struct PickerOptionView {
     pub name: String,
     /// Whether this picker supports the current list's enabled entry count.
     pub enabled: bool,
-    /// Localized explanation when disabled.
-    pub reason: String,
+    /// Inclusive visible-entry count range accepted by this picker.
+    pub entries: RangeInclusive<usize>,
     /// Whether this picker is active on the current list.
     pub active: bool,
 }
@@ -366,23 +367,18 @@ impl AppController {
 
     /// Returns registered pickers and their eligibility for the current list's active entries.
     pub fn picker_options(&self) -> Vec<PickerOptionView> {
-        let ui_language = self.ui_language();
-        let lang = ui_language.picker_language();
+        let lang = self.ui_language().picker_language();
         let count = self.doc.visible_entries().count();
         self.registry
             .all()
             .iter()
             .map(|entry| {
                 let meta = entry.meta();
-                let (enabled, reason) = match meta.accepts(count) {
-                    Ok(()) => (true, String::new()),
-                    Err(_) => (false, format_entry_range_reason(meta.entries.clone(), ui_language == UiLanguage::En)),
-                };
                 PickerOptionView {
                     id: meta.id.to_owned(),
                     name: meta.name.get(lang).to_owned(),
-                    enabled,
-                    reason,
+                    enabled: meta.accepts(count).is_ok(),
+                    entries: meta.entries.clone(),
                     active: meta.id == self.picker.meta().id,
                 }
             })
@@ -1261,14 +1257,6 @@ impl AppController {
     }
 }
 
-fn format_entry_range_reason(range: std::ops::RangeInclusive<usize>, en: bool) -> String {
-    if en {
-        format!("Needs {}–{} entries", range.start(), range.end())
-    } else {
-        format!("Richiede {}–{} voci", range.start(), range.end())
-    }
-}
-
 fn single_line(text: &str) -> String {
     text.replace("\r\n", " ").replace(['\r', '\n'], " ")
 }
@@ -2113,5 +2101,24 @@ mod tests {
         let _ = ctrl.step_frame(now, vp, "vello-cpu", false);
         assert!(ctrl.take_ui_refresh());
         assert_eq!(ctrl.spin_block(), None);
+    }
+
+    #[test]
+    fn disabled_picker_reports_its_entry_range() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        let before = ctrl.picker_options();
+        assert!(before[0].enabled);
+        assert_eq!(before[0].entries, 2..=1000);
+        let name = before[0].name.clone();
+
+        let hide_ids: Vec<EntryId> = ctrl.doc().entries[1..6].iter().map(|e| e.id).collect();
+        for id in hide_ids {
+            assert!(ctrl.toggle_entry_enabled(id));
+        }
+
+        let after = ctrl.picker_options();
+        assert!(!after[0].enabled);
+        assert_eq!(after[0].entries, 2..=1000);
+        assert_eq!(after[0].name, name);
     }
 }

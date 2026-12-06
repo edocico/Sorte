@@ -41,7 +41,6 @@ use sorte_store::{IoChannel, Language, Store, ThemeMode};
 
 use crate::controller::{AppController, ControllerInit, PickerFieldKind, SpinBlock};
 use crate::fonts::bundled_assets;
-use crate::locale::UiLanguage;
 use crate::notices::{Notice, Reason, Warning};
 use crate::registry::PickerRegistry;
 
@@ -76,7 +75,7 @@ impl CliArgs {
         while let Some(arg) = args.next() {
             match arg.as_str() {
                 "-h" | "--help" => {
-                    println!("Uso: sorte [--cpu] [--renderer skia|femtovg|software|skia-software] [--overlay]");
+                    println!("Usage: sorte [--cpu] [--renderer skia|femtovg|software|skia-software] [--overlay]");
                     std::process::exit(0);
                 }
                 "--cpu" => backend = BackendPreference::Cpu,
@@ -800,14 +799,8 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         let c = Rc::clone(ctrl);
         ui.on_result_action(move |kind| {
             let Some(win) = weak.upgrade() else { return };
-            let action = match kind {
-                1 => ResultAction::HideChoice,
-                2 => ResultAction::HideAllInstances,
-                3 => ResultAction::AddCount,
-                _ => ResultAction::Done,
-            };
             let mut ctrl = c.borrow_mut();
-            ctrl.apply_result_action(action);
+            ctrl.apply_result_action(result_action_from_code(kind));
             win.set_result_focus_idx(0);
             sync_ui(&win, &ctrl);
             request_draw(&win);
@@ -1030,9 +1023,7 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
     let prefs = ctrl.app_settings();
     // Every sync selects the bundle, rather than trusting Slint's startup choice, which reads
     // only the first OS locale. Selecting the language already shown changes nothing.
-    let lang = ctrl.ui_language();
-    let _ = slint::select_bundled_translation(lang.bundle_name());
-    let en = lang == UiLanguage::En;
+    let _ = slint::select_bundled_translation(ctrl.ui_language().bundle_name());
     // Slint resolves System against the OS scheme, and follows it live.
     ui.invoke_apply_appearance(theme_index(prefs.theme), prefs.reduce_motion);
 
@@ -1050,11 +1041,8 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
     }
     ui.set_hover_label(SharedString::from(ctrl.hover_label().unwrap_or("")));
 
-    let visible = doc.visible_entries().count();
-    let total = doc.entries.len();
-    let summary =
-        if en { format!("{visible} active of {total} entries") } else { format!("{visible} attive su {total} voci") };
-    ui.set_entries_summary(SharedString::from(summary));
+    ui.set_entry_count(count_i32(doc.entries.len()));
+    ui.set_active_entry_count(count_i32(doc.visible_entries().count()));
 
     let entry_rows: Vec<EntryRow> = doc
         .entries
@@ -1075,37 +1063,10 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
         .history
         .iter()
         .rev()
-        .map(|h| {
-            let action = match h.action {
-                ResultAction::Done => {
-                    if en {
-                        "Done"
-                    } else {
-                        "Fatto"
-                    }
-                }
-                ResultAction::HideChoice => {
-                    if en {
-                        "Hidden"
-                    } else {
-                        "Nascosta"
-                    }
-                }
-                ResultAction::HideAllInstances => {
-                    if en {
-                        "Hid matches"
-                    } else {
-                        "Nascoste uguali"
-                    }
-                }
-                ResultAction::AddCount => "+1",
-            };
-            HistoryRow {
-                text: SharedString::from(h.text.as_str()),
-                time_label: SharedString::from(h.at.format("%Y-%m-%d %H:%M").to_string()),
-                action_label: SharedString::from(action),
-                picker_label: SharedString::from(h.picker.as_str()),
-            }
+        .map(|h| HistoryRow {
+            text: SharedString::from(h.text.as_str()),
+            time_label: SharedString::from(locale::history_time_label(h.at, &chrono::Local)),
+            action: result_action_code(h.action),
         })
         .collect();
     if let Some(model) = models::sync_model(&ui.get_history(), history_rows, |a, b| a == b) {
@@ -1119,7 +1080,8 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
             id: SharedString::from(p.id),
             name: SharedString::from(p.name),
             enabled: p.enabled,
-            reason: SharedString::from(p.reason),
+            min_entries: count_i32(*p.entries.start()),
+            max_entries: count_i32(*p.entries.end()),
             active: p.active,
         })
         .collect();
@@ -1257,6 +1219,24 @@ fn same_field_row(a: &SchemaFieldRow, b: &SchemaFieldRow) -> bool {
 /// A Slint colour as `[r, g, b, a]`.
 fn color_rgba(c: slint::Color) -> [u8; 4] {
     [c.red(), c.green(), c.blue(), c.alpha()]
+}
+
+fn result_action_from_code(code: i32) -> ResultAction {
+    match code {
+        1 => ResultAction::HideChoice,
+        2 => ResultAction::HideAllInstances,
+        3 => ResultAction::AddCount,
+        _ => ResultAction::Done,
+    }
+}
+
+fn result_action_code(action: ResultAction) -> i32 {
+    match action {
+        ResultAction::Done => 0,
+        ResultAction::HideChoice => 1,
+        ResultAction::HideAllInstances => 2,
+        ResultAction::AddCount => 3,
+    }
 }
 
 fn count_i32(n: usize) -> i32 {
