@@ -896,6 +896,13 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
     }
 
     {
+        let c = Rc::clone(ctrl);
+        ui.on_preview_pref_volume(move |pct| {
+            c.borrow_mut().preview_pref_volume((pct.clamp(0, 100) as f32) / 100.0);
+        });
+    }
+
+    {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
         ui.on_set_pref_volume(move |pct| {
@@ -914,6 +921,13 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
             let mut ctrl = c.borrow_mut();
             ctrl.set_pref_reduce_motion(enabled);
             sync_ui(&win, &ctrl);
+        });
+    }
+
+    {
+        let c = Rc::clone(ctrl);
+        ui.on_preview_pref_trim_ms(move |ms| {
+            c.borrow_mut().preview_pref_trim_ms(ms);
         });
     }
 
@@ -1153,9 +1167,9 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
         Language::It => 1,
         Language::En => 2,
     });
-    ui.set_pref_volume_pct((prefs.master_volume * 100.0).round() as i32);
+    ui.set_pref_volume_pct((prefs.master_volume * 100.0).round());
     ui.set_pref_reduce_motion(prefs.reduce_motion);
-    ui.set_pref_trim_ms(prefs.audio_trim_ms);
+    ui.set_pref_trim_ms(prefs.audio_trim_ms as f32);
 }
 
 /// The index of `theme` in Preferences and in `apply-appearance`: System 0, Light 1, Dark 2.

@@ -179,9 +179,9 @@ export component MainWindow inherits Window {
     // Global preferences (0 = System, 1 = Light/It, 2 = Dark/En)
     in-out property <int> pref-theme: 0;
     in-out property <int> pref-lang: 0;
-    in-out property <int> pref-volume-pct: 85;
+    in-out property <float> pref-volume-pct: 85;
     in-out property <bool> pref-reduce-motion: false;
-    in-out property <int> pref-trim-ms: 0;
+    in-out property <float> pref-trim-ms: 0;
 
     // Whether apply-appearance has assigned Palette.color-scheme, which ends its binding to the
     // OS scheme.
@@ -247,8 +247,10 @@ export component MainWindow inherits Window {
 
     callback set-pref-theme(int);
     callback set-pref-lang(int);
+    callback preview-pref-volume(int);
     callback set-pref-volume(int);
     callback set-pref-reduce-motion(bool);
+    callback preview-pref-trim-ms(int);
     callback set-pref-trim-ms(int);
 
     // Hands the keyboard back to the window shortcuts. Focus doesn't come back by itself: when
@@ -1275,15 +1277,16 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         spacing: 4px;
                         Text {
-                            text: @tr("Volume: {}%", root.pref-volume-pct);
+                            text: @tr("Volume: {}%", round(root.pref-volume-pct));
                             color: Tokens.text-primary;
                             font-size: 13px;
                         }
                         Slider {
                             minimum: 0;
                             maximum: 100;
-                            value: root.pref-volume-pct;
-                            changed(v) => { root.set-pref-volume(round(v)); }
+                            value <=> root.pref-volume-pct;
+                            changed(v) => { root.preview-pref-volume(round(v)); }
+                            released(v) => { root.set-pref-volume(round(v)); }
                         }
                     }
 
@@ -1296,15 +1299,16 @@ export component MainWindow inherits Window {
                     VerticalLayout {
                         spacing: 4px;
                         Text {
-                            text: @tr("Audio trim: {} ms", root.pref-trim-ms);
+                            text: @tr("Audio trim: {} ms", round(root.pref-trim-ms));
                             color: Tokens.text-primary;
                             font-size: 13px;
                         }
                         Slider {
                             minimum: -100;
                             maximum: 100;
-                            value: root.pref-trim-ms;
-                            changed(v) => { root.set-pref-trim-ms(round(v)); }
+                            value <=> root.pref-trim-ms;
+                            changed(v) => { root.preview-pref-trim-ms(round(v)); }
+                            released(v) => { root.set-pref-trim-ms(round(v)); }
                         }
                     }
                 }

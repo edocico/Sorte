@@ -900,12 +900,21 @@ impl AppController {
         self.autosave.schedule_settings(self.app_settings.clone());
     }
 
-    /// Updates master audio volume (`0.0..=1.0`).
+    /// Previews master audio volume (`0.0..=1.0`) while dragging without scheduling a save.
+    pub fn preview_pref_volume(&mut self, volume: f32) {
+        self.apply_pref_volume(volume);
+    }
+
+    /// Updates master audio volume (`0.0..=1.0`) and schedules a settings save.
     pub fn set_pref_volume(&mut self, volume: f32) {
+        self.apply_pref_volume(volume);
+        self.autosave.schedule_settings(self.app_settings.clone());
+    }
+
+    fn apply_pref_volume(&mut self, volume: f32) {
         let clamped = if volume.is_finite() { volume.clamp(0.0, 1.0) } else { 0.85 };
         self.app_settings.master_volume = clamped;
         self.audio.set_master_volume(clamped);
-        self.autosave.schedule_settings(self.app_settings.clone());
     }
 
     /// Updates reduce-motion preference.
@@ -914,12 +923,21 @@ impl AppController {
         self.autosave.schedule_settings(self.app_settings.clone());
     }
 
-    /// Updates audio latency calibration offset (`-100..=100` ms).
+    /// Previews audio latency calibration offset (`-100..=100` ms) while dragging without scheduling a save.
+    pub fn preview_pref_trim_ms(&mut self, trim_ms: i32) {
+        self.apply_pref_trim_ms(trim_ms);
+    }
+
+    /// Updates audio latency calibration offset (`-100..=100` ms) and schedules a settings save.
     pub fn set_pref_trim_ms(&mut self, trim_ms: i32) {
+        self.apply_pref_trim_ms(trim_ms);
+        self.autosave.schedule_settings(self.app_settings.clone());
+    }
+
+    fn apply_pref_trim_ms(&mut self, trim_ms: i32) {
         let clamped = trim_ms.clamp(-100, 100);
         self.app_settings.audio_trim_ms = clamped;
         self.audio.set_trim_ms(f64::from(clamped));
-        self.autosave.schedule_settings(self.app_settings.clone());
     }
 
     /// Saves latest window dimensions across launches.
@@ -1533,5 +1551,27 @@ mod tests {
         let saved = ctrl.store.load_list(ctrl.doc().id).expect("load saved");
         assert_eq!(saved.settings.spin_duration_secs, 10);
         assert_ne!(saved.picker_settings.get("speed"), Some(&json!(9)));
+    }
+
+    #[test]
+    fn preference_drags_save_once_on_release() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        ctrl.preview_pref_volume(0.5);
+        ctrl.preview_pref_volume(0.3);
+        ctrl.preview_pref_trim_ms(40);
+        assert_eq!(ctrl.app_settings().master_volume, 0.3);
+        assert_eq!(ctrl.app_settings().audio_trim_ms, 40);
+
+        ctrl.flush_storage().expect("flush");
+        let before_release = ctrl.store.load_settings().expect("load settings");
+        assert_eq!(before_release.master_volume, 0.85);
+        assert_eq!(before_release.audio_trim_ms, 0);
+
+        ctrl.set_pref_volume(0.3);
+        ctrl.set_pref_trim_ms(40);
+        ctrl.flush_storage().expect("flush");
+        let after_release = ctrl.store.load_settings().expect("reload settings");
+        assert_eq!(after_release.master_volume, 0.3);
+        assert_eq!(after_release.audio_trim_ms, 40);
     }
 }
