@@ -34,8 +34,14 @@ const HUB_INNER_COLOR: Color = Color::from_rgba8(242, 245, 250, 255);
 const POINTER_FILL: Color = Color::from_rgba8(255, 214, 70, 255);
 const POINTER_STROKE: Color = Color::from_rgba8(24, 26, 32, 255);
 const DIVIDER_COLOR: Color = Color::from_rgba8(15, 18, 24, 90);
-const DARK_INK: Color = Color::from_rgba8(18, 20, 26, 255);
-const LIGHT_INK: Color = Color::from_rgba8(252, 253, 255, 255);
+/// Label ink on light fills. Against any opaque fill, its contrast and [`LIGHT_INK`]'s multiply to
+/// 21, so the higher of the two is at least sqrt(21) ≈ 4.58:1, above WCAG AA's 4.5:1 for text.
+const DARK_INK: Color = Color::BLACK;
+/// Label ink on dark fills.
+const LIGHT_INK: Color = Color::WHITE;
+/// What a translucent entry colour is flattened over: slices are drawn opaque, so the ink is chosen
+/// against what is on screen, whatever the page.
+const TRANSLUCENT_BASE: Color = Color::WHITE;
 
 /// Normalized hub radius relative to the wheel radius; kept in sync between hit-testing and drawing.
 pub(crate) const HUB_RATIO: f64 = 0.115;
@@ -236,7 +242,7 @@ pub(crate) fn entry_at_point(slices: &[SliceArc], position: Point, viewport: Vie
 
 fn slice_color(explicit: Option<Color>, index: usize, count: usize) -> Color {
     if let Some(color) = explicit {
-        return color;
+        return flatten_over(color, TRANSLUCENT_BASE);
     }
     let len = PALETTE.len();
     let mut slot = index % len;
@@ -284,18 +290,24 @@ fn draw_radial_label(
     }
 }
 
-/// High-contrast WCAG ink choice (dark ink vs light ink) for an sRGB background color.
+/// The label ink with the higher WCAG contrast against the opaque bg; a tie goes to light ink.
 fn contrast_ink(bg: Color) -> Color {
-    let [r, g, b, _] = bg.components;
-    let lum = 0.2126 * srgb_to_linear(f64::from(r))
-        + 0.7152 * srgb_to_linear(f64::from(g))
-        + 0.0722 * srgb_to_linear(f64::from(b));
-    // Threshold (sqrt(1.05 * 0.05) - 0.05 ≈ 0.179) maximizes min contrast ratio cleanly.
-    if lum > 0.22 { DARK_INK } else { LIGHT_INK }
+    if contrast_ratio(bg, DARK_INK) > contrast_ratio(bg, LIGHT_INK) { DARK_INK } else { LIGHT_INK }
 }
 
-fn srgb_to_linear(c: f64) -> f64 {
-    if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+/// WCAG 2.1 contrast ratio of two colours' sRGB components, 1..=21; alpha ignored.
+fn contrast_ratio(a: Color, b: Color) -> f64 {
+    let [la, lb] = [a, b].map(|c| f64::from(c.discard_alpha().relative_luminance()));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// `fill` composited source-over onto the opaque `base` in gamma-encoded sRGB, as the renderers
+/// blend, returned with alpha 1.0; an opaque `fill` comes back bit-identical.
+fn flatten_over(fill: Color, base: Color) -> Color {
+    let [r, g, b, a] = fill.components;
+    let [kr, kg, kb, _] = base.components;
+    let over = |c: f32, k: f32| c * a + k * (1.0 - a);
+    Color::new([over(r, kr), over(g, kg), over(b, kb), 1.0])
 }
 
 fn wedge_path(radius: f64, start: f64, span: f64) -> BezPath {
@@ -320,4 +332,67 @@ fn annulus_path(outer_r: f64, inner_r: f64) -> BezPath {
         path.push(*el);
     }
     path
+}
+
+#[cfg(test)]
+mod tests {
+    use peniko::color::Rgba8;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn contrast_ratio_matches_wcag_reference_values() {
+        assert!((contrast_ratio(Color::BLACK, Color::WHITE) - 21.0).abs() < 1e-4);
+        assert!((contrast_ratio(Color::WHITE, Color::BLACK) - 21.0).abs() < 1e-4);
+        // WebAIM's published values: #767676 is the lightest grey that passes AA on white.
+        let on_white = |grey: u8| contrast_ratio(Color::from_rgb8(grey, grey, grey), Color::WHITE);
+        assert!((on_white(0x76) - 4.54).abs() < 0.005, "#767676 on white: {:.4}:1", on_white(0x76));
+        assert!((on_white(0x77) - 4.48).abs() < 0.005, "#777777 on white: {:.4}:1", on_white(0x77));
+    }
+
+    #[test]
+    fn every_default_palette_colour_gets_a_label_ink_of_at_least_4_5_to_1() {
+        for (i, &fill) in PALETTE.iter().enumerate() {
+            let ratio = contrast_ratio(contrast_ink(fill), fill);
+            assert!(ratio >= 4.5, "palette[{i}] {:?}: {ratio:.2}:1", fill.to_rgba8());
+        }
+    }
+
+    #[test]
+    fn colours_the_old_threshold_failed_get_a_readable_ink() {
+        // Under the old rule (off-black or off-white ink, switched at a luminance of 0.22) a mid
+        // grey got 3.88:1, and this magenta 3.82:1, the lowest over all of sRGB.
+        for fill in [Color::from_rgb8(128, 128, 128), Color::from_rgb8(218, 54, 206)] {
+            let ratio = contrast_ratio(contrast_ink(fill), fill);
+            assert!(ratio >= 4.5, "{:?}: {ratio:.2}:1", fill.to_rgba8());
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn the_label_ink_is_black_or_white_whichever_contrasts_more(rgb in any::<[u8; 3]>()) {
+            let [r, g, b] = rgb;
+            let fill = Color::from_rgb8(r, g, b);
+            let ink = contrast_ink(fill);
+            prop_assert!(ink == Color::BLACK || ink == Color::WHITE, "ink {:?} on {:?}", ink.to_rgba8(), rgb);
+            let other = if ink == Color::BLACK { Color::WHITE } else { Color::BLACK };
+            let ratio = contrast_ratio(ink, fill);
+            prop_assert!(ratio >= 4.5, "{:?} on {:?}: {ratio:.2}:1", ink.to_rgba8(), rgb);
+            prop_assert!(ratio >= contrast_ratio(other, fill), "the other ink contrasts more on {:?}", rgb);
+        }
+    }
+
+    #[test]
+    fn translucent_entry_colours_are_flattened_over_white_and_inked_against_the_result() {
+        let navy = slice_color(Some(Color::from_rgba8(0, 0, 128, 64)), 0, 3);
+        assert_eq!(navy.to_rgba8(), Rgba8 { r: 191, g: 191, b: 223, a: 255 });
+        // Black reaches 11.7:1 on the flattened navy. The raw navy would have taken white, which
+        // reaches 1.8:1 on what is drawn.
+        assert_eq!(contrast_ink(navy), Color::BLACK, "ink on {:?}", navy.to_rgba8());
+        let clear = slice_color(Some(Color::from_rgba8(0, 0, 0, 0)), 0, 3);
+        assert_eq!(clear.to_rgba8(), Rgba8 { r: 255, g: 255, b: 255, a: 255 });
+        let cobalt = Color::from_rgb8(47, 118, 224);
+        assert_eq!(slice_color(Some(cobalt), 0, 3), cobalt, "an opaque entry colour is drawn as it is");
+    }
 }
