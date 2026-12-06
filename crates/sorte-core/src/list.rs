@@ -77,6 +77,11 @@ impl ListDoc {
         self.entries.iter().find(|entry| entry.id == id)
     }
 
+    /// Position of the entry with `id`, if the list has it.
+    pub fn index_of(&self, id: EntryId) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.id == id)
+    }
+
     /// The entries the picker shows and the draw chooses among: the enabled ones, in order.
     pub fn visible_entries(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().filter(|entry| entry.enabled)
@@ -183,6 +188,14 @@ mod tests {
         assert_eq!(list.entry(EntryId::random()), None);
         let visible: Vec<&str> = list.visible_entries().map(|entry| entry.text.as_str()).collect();
         assert_eq!(visible, ["a", "c"]);
+    }
+
+    #[test]
+    fn index_of_finds_an_entry_by_id() {
+        let list = list_of(&["a", "b", "c"]);
+        assert_eq!(list.index_of(list.entries[0].id), Some(0));
+        assert_eq!(list.index_of(list.entries[2].id), Some(2));
+        assert_eq!(list.index_of(EntryId::random()), None);
     }
 
     #[test]

@@ -31,7 +31,7 @@ use slint::{
 #[cfg(target_os = "macos")]
 use slint::{GraphicsAPI, RenderingState};
 use sorte_audio::AudioController;
-use sorte_core::ResultAction;
+use sorte_core::{EntryId, ListId, ResultAction};
 use sorte_pickers::{PointerEvent, PointerPhase, Viewport};
 use sorte_stage::{CpuStage, GpuConfig, StageConfig, VelloStage, init_gpu};
 use sorte_store::{Language, Store, ThemeMode};
@@ -515,104 +515,84 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
-        ui.on_toggle_entry_enabled(move |idx| {
+        ui.on_toggle_entry_enabled(move |id_str| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if idx >= 0 && ctrl.toggle_entry_enabled(idx as usize) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
+            if let Ok(id) = id_str.parse::<EntryId>() {
+                ctrl.toggle_entry_enabled(id);
             }
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
         });
     }
 
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
-        ui.on_set_entry_text(move |idx, text| {
+        ui.on_set_entry_text(move |id_str, text| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if idx >= 0 && ctrl.set_entry_text(idx as usize, text.into()) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
+            if let Ok(id) = id_str.parse::<EntryId>() {
+                ctrl.set_entry_text(id, text.into());
             }
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
         });
     }
 
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
-        ui.on_step_entry_weight(move |idx, delta| {
+        ui.on_step_entry_weight(move |id_str, delta| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if idx >= 0 && ctrl.step_entry_weight(idx as usize, delta) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
+            if let Ok(id) = id_str.parse::<EntryId>() {
+                ctrl.step_entry_weight(id, delta);
             }
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
         });
     }
 
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
-        ui.on_move_entry_up(move |idx| {
+        ui.on_move_entry(move |id_str, onto_str| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if idx > 0 && ctrl.move_entry(idx as usize, (idx - 1) as usize) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
+            if let (Ok(id), Ok(onto)) = (id_str.parse::<EntryId>(), onto_str.parse::<EntryId>()) {
+                ctrl.move_entry(id, onto);
             }
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
         });
     }
 
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
-        ui.on_move_entry_down(move |idx| {
+        ui.on_duplicate_entry(move |id_str| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if idx >= 0 && ctrl.move_entry(idx as usize, (idx + 1) as usize) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
+            if let Ok(id) = id_str.parse::<EntryId>() {
+                ctrl.duplicate_entry(id);
             }
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
         });
     }
 
     {
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
-        ui.on_move_entry(move |from, to| {
+        ui.on_remove_entry(move |id_str| {
             let Some(win) = weak.upgrade() else { return };
             let mut ctrl = c.borrow_mut();
-            if from >= 0 && to >= 0 && ctrl.move_entry(from as usize, to as usize) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
+            if let Ok(id) = id_str.parse::<EntryId>() {
+                ctrl.remove_entry(id);
             }
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        let c = Rc::clone(ctrl);
-        ui.on_duplicate_entry(move |idx| {
-            let Some(win) = weak.upgrade() else { return };
-            let mut ctrl = c.borrow_mut();
-            if idx >= 0 && ctrl.duplicate_entry(idx as usize) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
-            }
-        });
-    }
-
-    {
-        let weak = ui.as_weak();
-        let c = Rc::clone(ctrl);
-        ui.on_remove_entry(move |idx| {
-            let Some(win) = weak.upgrade() else { return };
-            let mut ctrl = c.borrow_mut();
-            if idx >= 0 && ctrl.remove_entry(idx as usize) {
-                sync_ui(&win, &ctrl);
-                request_draw(&win);
-            }
+            sync_ui(&win, &ctrl);
+            request_draw(&win);
         });
     }
 
@@ -792,9 +772,9 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         let c = Rc::clone(ctrl);
         ui.on_switch_list(move |id_str| {
             let Some(win) = weak.upgrade() else { return };
-            if let Ok(uuid) = id_str.as_str().parse() {
+            if let Ok(id) = id_str.parse::<ListId>() {
                 let mut ctrl = c.borrow_mut();
-                if let Err(err) = ctrl.switch_list(sorte_core::ListId(uuid), Instant::now()) {
+                if let Err(err) = ctrl.switch_list(id, Instant::now()) {
                     eprintln!("switch_list failed: {err}");
                 }
                 sync_ui(&win, &ctrl);
@@ -836,9 +816,9 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         let c = Rc::clone(ctrl);
         ui.on_delete_list(move |id_str| {
             let Some(win) = weak.upgrade() else { return };
-            if let Ok(uuid) = id_str.as_str().parse() {
+            if let Ok(id) = id_str.parse::<ListId>() {
                 let mut ctrl = c.borrow_mut();
-                if let Err(err) = ctrl.delete_list(sorte_core::ListId(uuid), Instant::now()) {
+                if let Err(err) = ctrl.delete_list(id, Instant::now()) {
                     eprintln!("delete_list failed: {err}");
                 }
                 sync_ui(&win, &ctrl);

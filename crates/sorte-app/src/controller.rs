@@ -460,37 +460,38 @@ impl AppController {
 
     /// Renames the current list if `title` differs.
     pub fn set_title(&mut self, title: String) -> bool {
-        let trimmed = title.trim().to_owned();
+        let trimmed = single_line(&title).trim().to_owned();
         if trimmed.is_empty() || trimmed == self.doc.title {
             return false;
         }
         self.apply_edit(Edit::SetTitle(trimmed))
     }
 
-    /// Toggles visibility of entry at `index`.
-    pub fn toggle_entry_enabled(&mut self, index: usize) -> bool {
-        let Some(entry) = self.doc.entries.get(index) else {
+    /// Toggles visibility of entry `id`.
+    pub fn toggle_entry_enabled(&mut self, id: EntryId) -> bool {
+        let Some(entry) = self.doc.entry(id) else {
             return false;
         };
         let updated = Entry { enabled: !entry.enabled, ..entry.clone() };
         self.apply_edit(Edit::ReplaceEntry(updated))
     }
 
-    /// Updates entry text at `index`.
-    pub fn set_entry_text(&mut self, index: usize, text: String) -> bool {
-        let Some(entry) = self.doc.entries.get(index) else {
+    /// Updates entry text for `id`.
+    pub fn set_entry_text(&mut self, id: EntryId, text: String) -> bool {
+        let Some(entry) = self.doc.entry(id) else {
             return false;
         };
-        if entry.text == text {
+        let normalized = single_line(&text);
+        if entry.text == normalized {
             return false;
         }
-        let updated = Entry { text, ..entry.clone() };
+        let updated = Entry { text: normalized, ..entry.clone() };
         self.apply_edit(Edit::ReplaceEntry(updated))
     }
 
-    /// Adjusts entry weight at `index` by `delta`, clamped to [`WEIGHT_RANGE`].
-    pub fn step_entry_weight(&mut self, index: usize, delta: i32) -> bool {
-        let Some(entry) = self.doc.entries.get(index) else {
+    /// Adjusts weight of entry `id` by `delta`, clamped to [`WEIGHT_RANGE`].
+    pub fn step_entry_weight(&mut self, id: EntryId, delta: i32) -> bool {
+        let Some(entry) = self.doc.entry(id) else {
             return false;
         };
         let next = (i64::from(entry.weight) + i64::from(delta))
@@ -502,31 +503,35 @@ impl AppController {
         self.apply_edit(Edit::ReplaceEntry(updated))
     }
 
-    /// Moves entry at `from` to `to`.
-    pub fn move_entry(&mut self, from: usize, to: usize) -> bool {
-        if from == to || from >= self.doc.entries.len() || to >= self.doc.entries.len() {
+    /// Moves entry `id` to the position currently held by `onto`.
+    pub fn move_entry(&mut self, id: EntryId, onto: EntryId) -> bool {
+        let (Some(from), Some(to)) = (self.doc.index_of(id), self.doc.index_of(onto)) else {
+            return false;
+        };
+        if from == to {
             return false;
         }
         self.apply_edit(Edit::MoveEntry { from, to })
     }
 
-    /// Duplicates the entry at `index` right after itself with a fresh id and zero count.
-    pub fn duplicate_entry(&mut self, index: usize) -> bool {
+    /// Duplicates entry `id` right after itself with a fresh id and zero count.
+    pub fn duplicate_entry(&mut self, id: EntryId) -> bool {
         if self.is_spinning() {
             return false;
         }
-        let Some(orig) = self.doc.entries.get(index) else {
+        let Some(index) = self.doc.index_of(id) else {
             return false;
         };
+        let orig = &self.doc.entries[index];
         let copy = Entry { id: EntryId::random(), count: 0, ..orig.clone() };
         self.apply_edit(Edit::InsertEntries { at: index + 1, entries: vec![copy] })
     }
 
-    /// Removes entry at `index`.
-    pub fn remove_entry(&mut self, index: usize) -> bool {
-        if index >= self.doc.entries.len() {
+    /// Removes entry `id`.
+    pub fn remove_entry(&mut self, id: EntryId) -> bool {
+        let Some(index) = self.doc.index_of(id) else {
             return false;
-        }
+        };
         self.apply_edit(Edit::RemoveEntries(index..index + 1))
     }
 
@@ -731,7 +736,8 @@ impl AppController {
             return Ok(());
         }
         self.flush_storage()?;
-        let clean = title.trim();
+        let normalized = single_line(&title);
+        let clean = normalized.trim();
         let mut doc = ListDoc::new(if clean.is_empty() { "Nuova lista" } else { clean });
         doc.entries.push(Entry::new("Opzione 1"));
         doc.entries.push(Entry::new("Opzione 2"));
@@ -1016,6 +1022,10 @@ fn format_entry_range_reason(range: std::ops::RangeInclusive<usize>, en: bool) -
     }
 }
 
+fn single_line(text: &str) -> String {
+    text.replace("\r\n", " ").replace(['\r', '\n'], " ")
+}
+
 fn starter_list() -> ListDoc {
     let mut doc = ListDoc::new("Pranzo");
     doc.entries = STARTER_ITEMS.into_iter().map(Entry::new).collect();
@@ -1246,14 +1256,15 @@ mod tests {
         let first_text = ctrl.doc().entries[0].text.clone();
         let first_id = ctrl.doc().entries[0].id;
 
-        assert!(ctrl.duplicate_entry(0));
+        assert!(ctrl.duplicate_entry(first_id));
         assert_eq!(ctrl.doc().entries.len(), 7);
         assert_eq!(ctrl.doc().entries[1].text, first_text);
         assert_ne!(ctrl.doc().entries[1].id, first_id);
         assert_eq!(ctrl.doc().entries[1].count, 0);
 
         let dup_id = ctrl.doc().entries[1].id;
-        assert!(ctrl.move_entry(1, 3));
+        let fourth_id = ctrl.doc().entries[3].id;
+        assert!(ctrl.move_entry(dup_id, fourth_id));
         assert_eq!(ctrl.doc().entries[3].id, dup_id);
 
         assert!(ctrl.undo());
@@ -1267,6 +1278,74 @@ mod tests {
         assert!(ctrl.redo());
         assert_eq!(ctrl.doc().entries[3].id, dup_id);
 
-        assert!(!ctrl.duplicate_entry(99));
+        assert!(!ctrl.duplicate_entry(EntryId::random()));
+    }
+
+    #[test]
+    fn entry_edits_by_id_ignore_an_id_that_undo_removed() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        let start: Vec<String> = ctrl.doc().entries.iter().map(|e| e.text.clone()).collect();
+        let pizza = ctrl.doc().entries[0].id;
+        assert!(ctrl.duplicate_entry(pizza));
+        let dup = ctrl.doc().entries[1].id;
+        assert!(ctrl.undo());
+        assert_eq!(ctrl.doc().entries.len(), 6);
+
+        assert!(!ctrl.toggle_entry_enabled(dup));
+        assert!(!ctrl.set_entry_text(dup, "X".into()));
+        assert!(!ctrl.step_entry_weight(dup, 1));
+        assert!(!ctrl.duplicate_entry(dup));
+        assert!(!ctrl.remove_entry(dup));
+        assert!(!ctrl.move_entry(dup, pizza));
+
+        let texts: Vec<String> = ctrl.doc().entries.iter().map(|e| e.text.clone()).collect();
+        assert_eq!(texts, start);
+        assert!(ctrl.doc().entries.iter().all(|e| e.enabled && e.weight == 1));
+        assert!(ctrl.can_redo());
+    }
+
+    #[test]
+    fn entry_edits_by_id_follow_the_entry_after_it_moves() {
+        let (_dir, mut ctrl, _now) = test_controller();
+        let start: Vec<String> = ctrl.doc().entries.iter().map(|e| e.text.clone()).collect();
+        let pizza = ctrl.doc().entries[0].id;
+        let pasta = ctrl.doc().entries[2].id;
+
+        assert!(ctrl.move_entry(pasta, pizza));
+        assert_eq!(ctrl.doc().entries[0].id, pasta);
+        assert_eq!(ctrl.doc().entries[1].text, "Pizza");
+
+        assert!(ctrl.toggle_entry_enabled(pasta));
+        assert!(!ctrl.doc().entries[0].enabled);
+
+        assert!(ctrl.step_entry_weight(pasta, 2));
+        assert_eq!(ctrl.doc().entries[0].weight, 3);
+
+        assert!(ctrl.set_entry_text(pasta, "Penne".into()));
+        assert_eq!(ctrl.doc().entries[0].text, "Penne");
+
+        assert!(ctrl.remove_entry(pasta));
+        assert_eq!(ctrl.doc().entries.len(), 5);
+
+        for _ in 0..5 {
+            assert!(ctrl.undo());
+        }
+        let texts: Vec<String> = ctrl.doc().entries.iter().map(|e| e.text.clone()).collect();
+        assert_eq!(texts, start);
+    }
+
+    #[test]
+    fn single_line_fields_store_no_line_breaks() {
+        let (_dir, mut ctrl, now) = test_controller();
+        let first_id = ctrl.doc().entries[0].id;
+
+        assert!(ctrl.set_entry_text(first_id, "A\r\nB".into()));
+        assert_eq!(ctrl.doc().entries[0].text, "A B");
+
+        assert!(ctrl.set_title("A\rB".into()));
+        assert_eq!(ctrl.doc().title, "A B");
+
+        ctrl.create_new_list("A\nB".into(), now).expect("create_new_list");
+        assert_eq!(ctrl.doc().title, "A B");
     }
 }

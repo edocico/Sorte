@@ -145,6 +145,7 @@ export component MainWindow inherits Window {
     }
     in property <[EntryRow]> entries: [];
     in property <[HistoryRow]> history: [];
+    private property <string> drag-id: "";
     private property <int> drag-from: -1;
     private property <int> drag-target: -1;
 
@@ -218,14 +219,12 @@ export component MainWindow inherits Window {
 
     callback commit-list-title(string);
     callback add-entries(string) -> bool;
-    callback toggle-entry-enabled(int);
-    callback set-entry-text(int, string);
-    callback step-entry-weight(int, int);
-    callback move-entry-up(int);
-    callback move-entry-down(int);
-    callback move-entry(int, int);
-    callback duplicate-entry(int);
-    callback remove-entry(int);
+    callback toggle-entry-enabled(string);
+    callback set-entry-text(string, string);
+    callback step-entry-weight(string, int);
+    callback move-entry(string, string);
+    callback duplicate-entry(string);
+    callback remove-entry(string);
     callback show-all-entries();
     callback reset-all-counts();
     callback shuffle-entries();
@@ -663,15 +662,18 @@ export component MainWindow inherits Window {
                                                 mouse-cursor: self.pressed ? grabbing : grab;
                                                 pointer-event(ev) => {
                                                     if (ev.kind == PointerEventKind.down) {
+                                                        root.drag-id = row.id;
                                                         root.drag-from = idx;
                                                         root.drag-target = idx;
                                                     } else if (ev.kind == PointerEventKind.up) {
                                                         if (root.drag-from >= 0 && root.drag-target >= 0 && root.drag-from != root.drag-target) {
-                                                            root.move-entry(root.drag-from, root.drag-target);
+                                                            root.move-entry(root.drag-id, root.entries[root.drag-target].id);
                                                         }
+                                                        root.drag-id = "";
                                                         root.drag-from = -1;
                                                         root.drag-target = -1;
                                                     } else if (ev.kind == PointerEventKind.cancel) {
+                                                        root.drag-id = "";
                                                         root.drag-from = -1;
                                                         root.drag-target = -1;
                                                     }
@@ -690,14 +692,14 @@ export component MainWindow inherits Window {
 
                                         CheckBox {
                                             checked: row.enabled;
-                                            toggled => { root.toggle-entry-enabled(idx); }
+                                            toggled => { root.toggle-entry-enabled(row.id); }
                                         }
                                         entry-text-edit := LineEdit {
                                             horizontal-stretch: 1;
                                             text: row.text;
                                             font-size: 13px;
                                             accepted(t) => {
-                                                root.set-entry-text(idx, t);
+                                                root.set-entry-text(row.id, t);
                                                 root.focus-shortcuts();
                                             }
                                         }
@@ -711,7 +713,7 @@ export component MainWindow inherits Window {
                                             text: "−";
                                             width: 26px;
                                             enabled: row.weight > 1;
-                                            clicked => { root.step-entry-weight(idx, -1); }
+                                            clicked => { root.step-entry-weight(row.id, -1); }
                                         }
                                         Text {
                                             text: row.weight;
@@ -725,24 +727,24 @@ export component MainWindow inherits Window {
                                             text: "+";
                                             width: 26px;
                                             enabled: row.weight < 1000;
-                                            clicked => { root.step-entry-weight(idx, 1); }
+                                            clicked => { root.step-entry-weight(row.id, 1); }
                                         }
                                         Button {
                                             text: "⧉";
                                             width: 26px;
-                                            clicked => { root.duplicate-entry(idx); }
+                                            clicked => { root.duplicate-entry(row.id); }
                                         }
                                         Button {
                                             text: "↑";
                                             width: 24px;
                                             enabled: idx > 0;
-                                            clicked => { root.move-entry-up(idx); }
+                                            clicked => { root.move-entry(row.id, root.entries[idx - 1].id); }
                                         }
                                         Button {
                                             text: "↓";
                                             width: 24px;
                                             enabled: idx + 1 < root.entries.length;
-                                            clicked => { root.move-entry-down(idx); }
+                                            clicked => { root.move-entry(row.id, root.entries[idx + 1].id); }
                                         }
                                         Button {
                                             text: "✕";
@@ -750,7 +752,7 @@ export component MainWindow inherits Window {
                                             // A Tab-focused ✕ goes with its row. A click never
                                             // focuses a Button, so it leaves the focus alone.
                                             clicked => {
-                                                root.remove-entry(idx);
+                                                root.remove-entry(row.id);
                                                 if (self.has-focus) {
                                                     root.focus-shortcuts();
                                                 }
