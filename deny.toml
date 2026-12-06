@@ -6,6 +6,11 @@ all-features = false
 
 [advisories]
 yanked = "warn"
+ignore = [
+    # chrono 0.4.45 is pulled transitively by i-slint-core 1.19.1 (as well as directly by
+    # sorte-core/sorte-store/sorte-app); keep ignored until Slint drops chrono and we migrate.
+    "RUSTSEC-2026-0543",
+]
 
 [licenses]
 # Only licences compatible with GPL-3.0-only. Slint, offered as GPL-3.0-only OR its own
