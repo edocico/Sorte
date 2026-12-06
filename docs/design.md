@@ -118,7 +118,7 @@ La finestra principale divide lo spazio tra la scena, a sinistra, e un pannello 
 | Presentazione | Solo la scena a schermo intero, con sfondo a tinta unita opzionale |
 | Informazioni | Versione, licenza GPLv3, licenze di terze parti e il widget AboutSlint, non obbligatorio con la GPLv3 |
 
-Su macOS Slint 1.18 aggiunge sempre un menu dell'app fisso (Informazioni standard, Servizi, Nascondi, Esci), e con il `BackendSelector` che serve al ponte wgpu non lo si può né togliere né estendere. Per questo Preferenze e Informazioni stanno nel menu della finestra anche su macOS, e le Preferenze si aprono anche con Cmd+, (deciso il 5 novembre 2026).
+Su macOS Slint 1.19 aggiunge sempre un menu dell'app fisso (Informazioni standard, Servizi, Nascondi, Esci), e con il `BackendSelector` che serve al ponte wgpu non lo si può né togliere né estendere. Per questo Preferenze e Informazioni stanno nel menu della finestra anche su macOS, e le Preferenze si aprono anche con Cmd+, (deciso il 5 novembre 2026).
 
 **Flusso principale**
 
@@ -156,9 +156,9 @@ Decisione: interfaccia in Slint, scena animata disegnata da Vello in una texture
 
 | Ambito | Scelta | Perché |
 | --- | --- | --- |
-| Linguaggio | Rust stable, edizione 2024, almeno Rust 1.92 (lo richiede Slint 1.18.1) | Prestazioni prevedibili, nessuna pausa del garbage collector durante le animazioni |
-| Interfaccia | [Slint](https://docs.slint.dev/latest/docs/rust/slint/wgpu_30/) 1.18 | UI desktop dichiarativa con anteprima dal vivo; dalla [1.17](https://github.com/slint-ui/slint/discussions/12124) drag and drop, icona di sistema, tooltip e ombre più ricche |
-| Scena animata | [Vello](https://docs.rs/crate/vello/latest) 0.11 su wgpu 30 | Grafica vettoriale ridisegnata sulla GPU a ogni frame: bordi e testo nitidi a qualunque angolo |
+| Linguaggio | Rust stable, edizione 2024, almeno Rust 1.95 (lo richiede Slint 1.19.1) | Prestazioni prevedibili, nessuna pausa del garbage collector durante le animazioni |
+| Interfaccia | [Slint](https://docs.slint.dev/latest/docs/rust/slint/wgpu_30/) 1.19 | UI desktop dichiarativa con anteprima dal vivo; dalla [1.17](https://github.com/slint-ui/slint/discussions/12124) drag and drop, icona di sistema, tooltip e ombre più ricche |
+| Scena animata | [Vello](https://docs.rs/crate/vello/latest) 0.12 su wgpu 30 | Grafica vettoriale ridisegnata sulla GPU a ogni frame: bordi e testo nitidi a qualunque angolo |
 | Ponte UI e scena | Feature `unstable-wgpu-30` di Slint | Slint e Vello condividono device e coda wgpu; la texture della scena entra nella UI con `Image::try_from` |
 | Testo nella scena | Parley, con i font Noto incorporati nell'app: Sans, Mono, Color Emoji e le scritture araba, ebraica, devanagari, bengalese e thai (SIL OFL 1.1, circa 7 MB); cinese, giapponese e coreano dai font di sistema (deciso il 5 novembre 2026) | Misura, adattamento e troncamento delle etichette; i glifi li disegna Vello. Etichette uguali sui tre sistemi e immagini di riferimento ripetibili |
 | Audio | [Kira](https://docs.rs/crate/kira/latest/source/src/lib.rs) 0.12 | Clock per programmare i suoni in anticipo, mixer ed effetti |
@@ -167,8 +167,8 @@ Decisione: interfaccia in Slint, scena animata disegnata da Vello in una texture
 
 **Vincoli che la scelta porta con sé**
 
-- **Versioni di wgpu allineate.** Slint 1.18 espone wgpu 29 e 30 dietro feature dichiarate instabili, che possono cambiare nelle minor; Vello 0.11 richiede wgpu 30. Slint, Vello e wgpu si fissano in \[workspace.dependencies\], Slint con \~1.18, e si aggiornano insieme; il codice wgpu sta tutto in `sorte-stage`.
-- **Ponte Slint↔wgpu.** `sorte-stage` crea device e coda wgpu con i limiti che servono a Vello: quelli di default di Slint (`Limits::downlevel_webgl2_defaults()`) hanno compute e storage a zero. `sorte-app` li passa a Slint con `WGPUConfiguration::Manual` e converte la texture della scena con `Image::try_from`, quindi tocca i tipi wgpu solo per passarli. La texture è `Rgba8Unorm` con `STORAGE_BINDING`, `TEXTURE_BINDING` e `RENDER_ATTACHMENT`. La feature `renderer-vello` di Slint non si attiva: porta Vello 0.10 su wgpu 29.
+- **Versioni di wgpu allineate.** Slint 1.19 espone wgpu 29 e 30 dietro feature dichiarate instabili, che possono cambiare nelle minor; Vello 0.12 richiede wgpu 30. Slint, Vello e wgpu si fissano in \[workspace.dependencies\], Slint con \~1.19, e si aggiornano insieme; il codice wgpu sta tutto in `sorte-stage`.
+- **Ponte Slint↔wgpu.** `sorte-stage` crea device e coda wgpu con i limiti che servono a Vello: quelli di default di Slint (`Limits::downlevel_webgl2_defaults()`) hanno compute e storage a zero. `sorte-app` li passa a Slint con `WGPUConfiguration::Manual` e converte la texture della scena con `Image::try_from`, quindi tocca i tipi wgpu solo per passarli. La texture è `Rgba8Unorm` con `STORAGE_BINDING`, `TEXTURE_BINDING` e `RENDER_ATTACHMENT`. La feature `renderer-vello` di Slint non si attiva: porta Vello 0.11 su wgpu 30, accanto alla 0.12.
 - **Vello è dichiarato in fase alpha e richiede GPU con compute shader.** Blur e filtri non ci sono ancora: il motion blur sarà un nostro passaggio wgpu. Per le GPU senza compute serve un renderer di riserva su CPU (vello\_cpu). Ha un'API sua e non disegna una vello::Scene, quindi Frame è un'astrazione di disegno nostra, con un backend Vello GPU e uno vello\_cpu in sorte-stage; RendererOptions::use\_cpu di Vello non basta, perché richiede comunque un device wgpu. Con vello\_cpu il motion blur si salta.
 - **Licenza di Slint.** La [Royalty-free 2.0](https://raw.githubusercontent.com/slint-ui/slint/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md) permette app desktop proprietarie gratis, a patto di mostrare il widget AboutSlint in una finestra Informazioni raggiungibile dal menu principale, oppure il badge di Slint sulla pagina di download. In alternativa c'è la GPLv3: Sorte la adotta ed è open source, quindi il widget AboutSlint resta come cortesia ma non è obbligatorio.
 
@@ -371,7 +371,7 @@ Caricamento e accelerazione, quando ci sono, sono tratti brevi in testa compresi
 - Testo radiale allineato al bordo. La dimensione è la minore tra il massimo del tema e quella che entra nella larghezza dello spicchio nel punto più vicino al centro.
 - Sotto i 9 px il testo non si disegna; la voce resta leggibile nell'elenco e nel tooltip al passaggio del mouse.
 - Il troncamento con i puntini di sospensione usa le misure di Parley.
-- I colori ciclano sulla tavolozza evitando che primo e ultimo spicchio coincidano; il colore del testo garantisce un contrasto WCAG di almeno 4,5:1.
+- I colori ciclano sulla tavolozza evitando che primo e ultimo spicchio coincidano; il colore del testo garantisce un contrasto WCAG di almeno 4,5:1. Il testo è nero o bianco, quello a contrasto maggiore; un colore di voce semitrasparente si disegna opaco, composto sul bianco, e il colore del testo si sceglie su quel risultato.
 
 ## Qualità delle animazioni
 
@@ -529,9 +529,9 @@ Pagine consultate il 5 novembre 2026.
 
 - [PickerWheel](https://pickerwheel.com/): funzionalità di riferimento.
 - [Slint 1.17, call for testing](https://github.com/slint-ui/slint/discussions/12124): novità per il desktop e rendering in texture wgpu.
-- [Slint, modulo wgpu\_29, documentazione 1.18.1](https://docs.slint.dev/latest/docs/rust/slint/wgpu_29/): integrazione wgpu, moduli 29 e 30, compatibilità con Bevy 0.19.
+- [Slint, modulo wgpu\_29, documentazione 1.19.1](https://docs.slint.dev/latest/docs/rust/slint/wgpu_29/): integrazione wgpu, moduli 29 e 30, compatibilità con Bevy 0.19.
 - [Slint Royalty-free License 2.0](https://raw.githubusercontent.com/slint-ui/slint/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md): condizioni di attribuzione e limiti.
-- [Vello 0.11.0 su docs.rs](https://docs.rs/crate/vello/latest): wgpu 30, fase alpha, compute shader, integrazione Lottie con velato.
+- [Vello 0.12.0 su docs.rs](https://docs.rs/crate/vello/latest): wgpu 30, fase alpha, compute shader, integrazione Lottie con velato.
 - [Kira 0.12.5 su docs.rs](https://docs.rs/crate/kira/latest/source/src/lib.rs): clock, backend audio, ottimizzazione delle dipendenze in debug.
 - [cargo-packager](https://github.com/crabnebula-dev/cargo-packager): formati di pacchetto e updater.
-- Sorgenti dei crate da crates.io (slint 1.18.1, vello 0.11.0, vello\_cpu 0.3.0, rand 0.10.3, kira 0.12.6, wgpu-types 30.0.1): verifica delle API, 5 novembre 2026.
+- Sorgenti dei crate da crates.io (slint 1.19.1, vello 0.12.0, vello\_cpu 0.4.0, wgpu 30.0.2, parley 0.13.0, winit 0.30.13, rand 0.10.3, kira 0.12.6, cpal 0.18.2): verifica delle API, 4 dicembre 2026.

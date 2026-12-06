@@ -3020,82 +3020,44 @@ Cross-check rulings on the choices:
 - Focus-paste choice 5: accept lost keyboard focus on buttons inside rebuilt lists? Ruling: Accept it only until task 10, whose in-place updates remove the cause. No per-row focus restores are added.
 - How do the four signature changes to AppController::new land? Ruling: As one ControllerInit struct, introduced in task 20 and extended by tasks 22, 23 and 26. Tests build it through test_support::test_init. Without it, new would reach 8 arguments and fail clippy::too_many_arguments under -D warnings.
 
-## Appendix B: manual checks to merge (input for Task 34)
+## Manual checklist
 
+Merged manual verification list across all six M2 Foundations areas, grouped for hardware testing.
 
-### From focus-paste
+### By OS and platform
 
-- [ ] On Windows, macOS, Linux X11 and Wayland, right after launch and without clicking: Space draws and F12 toggles the overlay. On macOS the frame loop still uses the rendering notifier.
-- [ ] Close the result, Lists, Preferences, About and the menu by every path: Esc, the Close button, a backdrop click, the Lists row switch, and Ctrl+, or Ctrl+N between modals. Space draws right after each.
-- [ ] Result overlay, including after drawing with Ctrl+Enter from the add field: Esc counts as Done, Enter runs the highlighted action, Tab and Shift+Tab move the highlight, and Space and letters do nothing.
-- [ ] After dragging or flinging the wheel, switching side tabs or moving a picker slider, Space draws. After deleting a list with the keyboard, Esc closes the Lists modal.
-- [ ] Space types a space in the add field, the title, entry rows and the new-list name. Esc leaves the field. Ctrl+Enter (Cmd+Enter on macOS) draws from the add field and keeps its text.
-- [ ] Multi-line paste into the add field from Notepad and Excel on Windows (CRLF), TextEdit or Notes on macOS, and a text editor on X11 and on Wayland. Use Ctrl/Cmd+V, right-click Paste and, on Linux, middle-click. Lines stay separate, Enter adds one entry per non-empty line, and one undo removes them all.
-- [ ] Shift+Enter breaks the line in the add field. Committing an IME composition (for example Japanese or Chinese input) with Enter does not add the entry.
-- [ ] Add row in light and dark themes: height next to the title row, alignment of the + button, growth to 5 lines and then scrolling, placeholder, focus underline, and no horizontal scrollbar for short lines.
-- [ ] Keyboard only: Tab through the entry rows and press − or + with Space. When the list refreshes and focus is lost, one Tab brings it back.
-- [ ] Click empty space inside the entries list and note whether it gives the keyboard back; the ListView may keep the press.
-- [ ] Italian locale: the add field's right-click menu (Undo, Redo, Cut, Copy, Paste, Select All). Cut, Copy, Paste and Select All have no Italian msgstr yet; this predates the change.
-- [ ] If option A is chosen: type an entry, press Enter, then Ctrl/Cmd+Z removes it; pressing Enter on the empty field, then Space, draws.
+- [ ] **Startup focus (Windows, macOS, Linux X11, Wayland):** Right after launch and without clicking, Space draws and F12 toggles the debug overlay. On macOS, verify the frame loop still uses the rendering notifier.
+- [ ] **Multi-line paste & IME:** Paste multi-line text into the add field from Notepad/Excel on Windows (CRLF), TextEdit/Notes on macOS, and a text editor on X11/Wayland using Ctrl/Cmd+V, right-click Paste, and (on Linux) middle-click. Lines stay separate, Enter adds one entry per non-empty line, Shift+Enter inserts a newline without submitting, and one Ctrl/Cmd+Z removes them all. Committing an IME composition (e.g., Japanese/Chinese) with Enter does not submit the entry.
+- [ ] **Apple Silicon audio stress:** On macOS (Apple Silicon), run `cargo test -p sorte-audio --release backend::tests` 20 times in a row — always green.
+- [ ] **Crash / power-loss durability:** On real hardware or a VM, edit a list, wait ~1 s for autosave, then cut power or hard-reset; after rebooting, the list file is intact and holds the last autosaved version.
 
-### From ui-models
+### By theme (Light, Dark, System)
 
-- [ ] Look tab: drag Speed from 5 to 9 in one gesture. The thumb follows the whole drag (today it stops after one step), and a single Ctrl+Z returns it to 5.
-- [ ] Drag Duration through several values and release. The label shows whole seconds during the drag; a single Ctrl+Z restores the start value and the thumb moves back.
-- [ ] Toggle 'Spin start sound', then press Ctrl+Z: the switch turns back on.
-- [ ] Rename the list in the title field and press Enter, then Ctrl+Z: the field shows the old title. Switch to another list from Lists: the field shows that list's title.
-- [ ] In a list of 50+ entries, scroll to the bottom and press + on a weight: the list doesn't jump and focus stays. Type in one row without pressing Enter, then press + on another row: the typed text stays.
-- [ ] Uncheck a row, then Ctrl+Z: it is checked again. Drag a row by ⋮⋮ onto another row, and use ↑/↓: the order changes, and one Ctrl+Z undoes each move.
-- [ ] Hide entries until only one is visible: the banner reads 'At least 2 active entries required'. Switch Preferences to Italiano: 'Servono almeno 2 voci attive'. Show all entries: the banner disappears immediately.
-- [ ] Preferences: note settings.json's modification time, then drag Volume slowly from 85 to 30 (pausing more than 0.5 s) and release. The file changes only once, and the next spin plays at the new volume.
-- [ ] Keyboard: Tab to a slider and press Right several times. Each press is one undo step (released fires on key-up).
-- [ ] Entry rows at the default window size and at full screen: is the ✕ remove button visible, or clipped by the 410 px side panel (the headless layout says clipped)?
+- [ ] **OS scheme following:** On Windows 11, macOS, GNOME (Wayland + Xorg), and KDE Plasma (Wayland + X11), toggle the OS dark/light appearance while Sorte runs with Preferences > Theme = System: side panel, Fluent widgets, and stage background switch together within 1 s without restart. Note KDE behaviour if no `xdg-desktop-portal` backend is installed.
+- [ ] **Cold start under dark/light OS:** Starting cold with Theme = System on a dark OS renders the first visible frame dark with no light flash; repeat on a light OS.
+- [ ] **Forced themes & About limitation:** Forced Light on a dark OS (or Dark on a light OS) follows the preference and ignores OS toggles; switching back to System tracks the OS again immediately. Note the known Slint limitation: after System -> Dark -> System on a dark OS, the About window's "Made with Slint" logo keeps its light-background variant until restart.
+- [ ] **Add row & banners in Light and Dark:** Check the add row (height next to Title, `+` alignment, growth to 5 lines then scrolling, placeholder, focus underline, no horizontal scrollbar on short lines) and notice banners (legible contrast, long path wrapping without hiding the Spin button, `Close` button reachable with Tab and activatable via Enter/Space without swallowing keys intended for the result overlay).
+- [ ] **Slice label & alpha contrast:** On Dark and Light themes with 10+ uncoloured entries, every slice label is crisp (cobalt and magenta slices now carry black text, violet keeps white). Hand-edit `lists/<uuid>.json` so two entries have `"#00008040"` and `"#00000000"`, reopen: slices appear opaque pale navy and white (no page bleed-through) with black labels, identically in both Vello GPU and `vello_cpu` fallback. Optionally sample cobalt `(47,118,224)` vs black `(0,0,0)` (4.79:1).
 
-### From persistence
+### By language (System, English, Italiano)
 
-- [ ] Write {oops into settings.json (Linux ~/.local/share/sorte, Windows %APPDATA%\Sorte\data, macOS ~/Library/Application Support/io.github.edocico.Sorte) and start Sorte: it opens with default preferences and a banner naming settings.json.corrupt-<stamp>, which holds {oops.
-- [ ] Put garbage in data-dir.json in the config folder (Linux ~/.config/sorte, Windows %APPDATA%\Sorte\config, macOS the data folder) and start: Sorte opens on the default data folder and shows a banner.
-- [ ] Put one damaged list file and one {"schema":99} file in lists/ and start: one 'set aside' banner and one 'left untouched' banner appear, and only the damaged file was renamed.
-- [ ] Switch Preferences between Italiano and English: every banner reads naturally in both languages, in singular and plural (1 file vs 2 files).
-- [ ] Check that banners are readable in Light and Dark, wrap long paths and don't hide the Spin button, that Close is reachable with Tab and works with Enter or Space, and that a focused Close doesn't swallow keys meant for the open result overlay.
-- [ ] While Sorte runs, remove write permission from lists/ (chmod a-w, or the folder's Security tab on Windows) and edit: a 'Couldn't save the list' banner appears within about a second. Restore permission without editing: the banner disappears within about 5 s, and the file holds the last edit.
-- [ ] Quit while saves still fail: Sorte exits and prints a warning, which is expected until the owner decides on a confirmation.
-- [ ] With a 1,000-entry list and over 100 saved lists, click the weight stepper or add entries quickly: the F12 overlay shows no stalls in frame times.
-- [ ] Make 120 edits, then undo repeatedly: undo stops after 100 steps.
-- [ ] On real hardware or a VM: edit, wait a second, then cut the power or hard-reset. After rebooting, the list file is intact and holds the last autosaved version.
+- [ ] **OS locale resolution:** On Windows (Italian/English display language), macOS (`[Français, Italiano]` vs `[English, Italiano]`), and Linux shell (`LANGUAGE=fr:it LANG=fr_FR.UTF-8 sorte`, `LANG=it_CH.UTF-8 sorte`, `LANG=de_DE.UTF-8 sorte`, `LC_ALL=C LANG=it_IT.UTF-8 sorte`), System resolves as specified.
+- [ ] **Live language switch & plurals:** Switch Preferences > Language between Italiano and English: all chrome switches immediately (entry summary, disabled picker range after hiding entries down to 1, history action labels, draw-count plurals `0`/`1`/`2`, damaged-file banners `1` vs `2` files, spin-block notice `'At least 2 active entries required'` ↔ `'Servono almeno 2 voci attive'` clearing immediately when entries are shown). User list titles and entry texts never change.
+- [ ] **Italian locale right-click menu:** With Italian UI active, right-click in the add field and verify the context menu reads `Annulla`, `Ripeti`, `Taglia`, `Copia`, `Incolla`, `Seleziona tutto`.
+- [ ] **Local timestamps & CLI `--help`:** History timestamps match local wall clock rather than UTC; `sorte --help` prints `Usage: sorte [--cpu] [--renderer skia|femtovg|software|skia-software] [--overlay]`.
+- [ ] **Localized default seeds:** Launch once with an empty data dir in English (`Lunch`: Pizza, Sushi, Pasta, Burger, Salad, Ramen; `New list`: Option 1, Option 2; `X (copy)`) and once in Italian (`Pranzo`: Pizza, Sushi, Pasta, Hamburger, Insalata, Ramen; `Nuova lista`: Opzione 1, Opzione 2; `X (copia)`).
 
-### From system-l10n
+### Daily use, sliders, persistence, and audio timing
 
-- [ ] Windows 11, theme System: while Sorte runs, toggle Settings > Personalization > Colors > app mode between Dark and Light. Side panel, Fluent widgets and stage background switch together within a second, with no restart and no mismatch between stage and panel.
-- [ ] macOS, theme System: switch System Settings > Appearance between Light, Dark and Auto while Sorte runs. Same result.
-- [ ] GNOME on Wayland: run gsettings set org.gnome.desktop.interface color-scheme prefer-dark, then default. Sorte follows live. Repeat on GNOME on Xorg, where only the portal reports the scheme.
-- [ ] KDE Plasma on Wayland and on X11: switch the Global Theme between Breeze Dark and Breeze. Sorte follows; note what happens when no xdg-desktop-portal backend is installed.
-- [ ] Cold start with the OS dark and theme System: the first visible frame is already dark, with no light flash of panel or stage. Repeat with the OS light.
-- [ ] Preferences > Theme Light on a dark OS, and Dark on a light OS: the whole UI and the stage follow the forced choice and ignore OS toggles. Back to System: the UI matches the OS at once and keeps following it.
-- [ ] About window after System -> Dark -> System on a dark OS: the only glitch is the 'Made with Slint' logo variant (known limitation), and it is correct again after a restart.
-- [ ] Language System on Windows: display language Italian -> Italian UI; English -> English UI. On macOS: preferred languages [Francais, Italiano] -> Italian; [English, Italiano] -> English.
-- [ ] Linux shell: LANGUAGE=fr:it LANG=fr_FR.UTF-8 sorte -> Italian; LANG=it_CH.UTF-8 sorte -> Italian; LANG=de_DE.UTF-8 sorte -> English; LC_ALL=C LANG=it_IT.UTF-8 sorte -> English.
-- [ ] Preferences > Language It <-> En: every text switches at once, including the entry summary, the picker disabled reason (disable entries until one is left), history action labels, the draw count and the damaged-file banner. List titles and entries do not change.
-- [ ] Plurals in both languages: history with 0, 1 and 2 draws; damaged-file banner with 1 and with 2 broken JSON files in lists/.
-- [ ] History times match the wall clock at the moment of each draw, not UTC (in Italy in winter, UTC would read one hour early).
-- [ ] If choice 1 is accepted, first launch with an empty data dir: English UI -> list 'Lunch' with Pizza, Sushi, Pasta, Burger, Salad, Ramen; Italian UI -> 'Pranzo' with Hamburger and Insalata. New list -> 'New list' with Option 1, Option 2 (or 'Nuova lista' with Opzione 1, Opzione 2). Duplicate -> 'X (copy)' or 'X (copia)'.
-- [ ] sorte --help prints 'Usage: sorte [--cpu] [--renderer skia|femtovg|software|skia-software] [--overlay]'.
+- [ ] **Modals & keyboard focus recovery:** Open and close Result, Lists, Preferences, About, and the menu by every path (Esc, Close button, backdrop click, Lists row switch, Ctrl+, / Ctrl+N between modals) — Space draws right after each. Result overlay (also after Ctrl/Cmd+Enter from add field): Esc = Done, Enter activates highlighted button, Tab/Shift+Tab cycle actions, Space/letters do nothing. Space types normally in all text fields (`add-edit`, title, entry rows, new-list name); Esc leaves any field. Note whether clicking empty space inside the entries `ListView` returns focus.
+- [ ] **Entry row geometry, drag, and in-place updates:** At default window size and full screen, verify the row `✕` remove button is unclipped and reachable. Scroll a 50+ entry list to the bottom and click `+` weight: scroll position and focus hold; an uncommitted draft in another row stays intact. Uncheck/drag `⋮⋮`/reorder `↑`/`↓` and rename list title, then undo each step with one Ctrl+Z. Make 120 edits and verify undo stops at 100 steps.
+- [ ] **Sliders & switches (Look & Preferences):** Drag Speed 5 -> 9 smoothly (single Ctrl+Z returns to 5); drag Duration (live whole-second preview, single Ctrl+Z restores); toggle `Spin start sound` and undo; Tab to a slider and tap Right repeatedly (one undo step per press); drag Volume 85 -> 30 slowly (> 0.5 s pause) and release while watching `settings.json` mtime (writes once on release, applied to next spin).
+- [ ] **Recovery & background save banners:** Test corrupt `settings.json` (`{oops`), corrupt `data-dir.json` garbage, one corrupt list + one `{"schema":99}` list (`set aside` vs `left untouched` notices), and live read-only `lists/` (`chmod a-w`, edit -> save-failure banner -> restore write permission -> banner clears within ~5 s and last edit persists). Quit while saves fail -> exit warning on stderr. Verify smooth frame times on F12 with 1,000 entries and 100+ lists.
+- [ ] **Audio timing, pre-roll, splice, and F12 HUD:** Start 10 spins with Space and 10 with the Spin button on 60 Hz and ≥ 144 Hz monitors: start sound aligns with wheel motion onset, wheel stays sharp (`blur: off` in F12) during the brief pre-roll (idle spin off and on), and `late: 0`, `limit: 0`. Test fast manual Stop (starts slowing ~0.1 s after press without jump, continuous ticks, same outcome), quick double Stop / immediate Stop right after Space, wheel fling (starts moving immediately), Reduce motion (short fade plays start/ticks/arrive), and high-latency/Bluetooth audio trim calibration.
 
-### From audio-timing
+### Provisional choices for owner sign-off
 
-- [ ] Sound on: start ten spins with Space and ten with the Spin button, on a 60 Hz and a ≥ 144 Hz monitor. The start sound is heard as the wheel begins to move, and F12 shows late: 0 and limit: 0.
-- [ ] The delay from Space to motion feels immediate. Repeat with audio trim at +100 ms and judge whether the longer delay is acceptable (cap question).
-- [ ] During the pre-roll the wheel stays sharp and still: no blurred frozen wheel, and F12 shows blur: off until it moves. Check with idle spin off and on.
-- [ ] Stop a fast spin: no jump at the press, the slowdown starts about 0.1 s later, ticks continue without a gap, the ratchet dips at most briefly, late stays 0, and the result is the drawn entry.
-- [ ] Press Stop twice quickly, and press Stop right after Space: no glitch, the same outcome, and the spin never ends later than it would have unstopped.
-- [ ] Fling the wheel: it leaves the hand without a pause (late may grow by a few, as expected).
-- [ ] With Reduce motion on, the short staging still plays the start, the ticks and the arrival.
-- [ ] On a Bluetooth or other high-latency output, after setting the trim, the start sound and the ticks stay on the motion.
-- [ ] On the Apple Silicon Mac, run cargo test -p sorte-audio --release backend::tests 20 times: always green.
-
-### From contrast
-
-- [ ] Dark and light theme, a list of 10 or more entries without colours: every slice label is legible; cobalt and magenta slices now carry black labels, violet keeps white, and the other slices look as before.
-- [ ] Edit a list file (lists/<uuid>.json) by hand so two entries have "#00008040" and "#00000000", then reopen it: the slices are opaque pale navy and white in both themes (the page never shows through the wheel), with black labels.
-- [ ] Spin once on the Vello renderer (with motion blur) and once on the vello_cpu fallback: slices and labels look the same as before apart from the ink colours.
-- [ ] Optional: in a screenshot, sample a cobalt slice and its label with a colour picker: (47,118,224) against (0,0,0) is 4.79:1.
+- [ ] **Post-add focus (Option A):** After Enter submits typed/pasted entries, keep keyboard focus in the add field (empty-field Enter / Esc / stage click returns focus to shortcuts; Ctrl/Cmd+Enter spins directly; Ctrl/Cmd+Z/Y on empty field undoes/redoes list edits). Confirm Option A vs switching to Option B.
+- [ ] **Unavailable custom data folder fallback:** When `data-dir.json` points to an uncreatable/unmounted folder, open the session on the default data folder with a notice and leave the pointer file untouched. Confirm until Sub-project 8 settles custom data-folder policy.
+- [ ] **Uncapped pre-roll (`pre-roll` shown in F12):** Repeat key/button spin with `audio_trim_ms = +100` and judge from F12's `pre-roll: N ms` readout whether the uncapped pre-roll latency feels natural or needs an upper cap.
+- [ ] **Default palette ink contrast:** Confirm keeping cobalt `#2f76e0` and magenta slices with black labels, or darker palette shades in the Look sub-project to keep white labels.
