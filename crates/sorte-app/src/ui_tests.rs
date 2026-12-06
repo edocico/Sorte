@@ -7,12 +7,13 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use i_slint_backend_testing::{ElementHandle, TestingBackend, TestingBackendOptions};
 use slint::platform::{Clipboard, Key, Platform, PlatformError, PointerEventButton, WindowAdapter, WindowEvent};
 use slint::private_unstable_api::re_exports::ColorScheme;
 use slint::{Color, ComponentHandle, LogicalSize, Model, ModelRc, SharedString, VecModel};
+use sorte_pickers::Viewport;
 use tempfile::TempDir;
 
 use crate::controller::AppController;
@@ -94,6 +95,11 @@ fn set_os_scheme(dark: bool) {
 /// timers, the change handlers and the pending items inside `if` and `for`.
 fn settle() {
     i_slint_backend_testing::mock_elapsed_time(Duration::ZERO);
+}
+
+/// Fills the thread-local default clipboard used by `TestPlatform`.
+fn set_clipboard(text: &str) {
+    CLIPBOARD.with(|slot| *slot.borrow_mut() = Some(text.to_owned()));
 }
 
 /// Presses and releases one key, as the keyboard does.
@@ -187,7 +193,10 @@ fn result_overlay_takes_the_keyboard_and_gives_it_back() {
     let record = Rc::clone(&actions);
     ui.on_result_action(move |action| record.borrow_mut().push(action));
     let (adds, add) = counter();
-    ui.on_add_entries(move |_| add());
+    ui.on_add_entries(move |_| {
+        add();
+        true
+    });
     let (spins, spin) = counter();
     ui.on_spin_or_stop(spin);
 
@@ -325,7 +334,10 @@ fn enter_in_the_new_list_field_gives_the_keyboard_back() {
 fn ctrl_enter_draws_from_a_text_field() {
     let ui = test_window();
     let (adds, add) = counter();
-    ui.on_add_entries(move |_| add());
+    ui.on_add_entries(move |_| {
+        add();
+        true
+    });
     let (spins, spin) = counter();
     ui.on_spin_or_stop(spin);
 
@@ -463,4 +475,151 @@ fn system_theme_follows_the_os_scheme_live() {
     settle();
     assert!(!is_dark(), "Light holds on a dark OS");
     assert_eq!(*seen.borrow(), [LIGHT_STAGE, DARK_STAGE, LIGHT_STAGE, DARK_STAGE, LIGHT_STAGE]);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn multi_line_paste_keeps_its_line_breaks() {
+    let ui = test_window();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&seen);
+    ui.on_add_entries(move |val| {
+        record.borrow_mut().push(val.to_string());
+        true
+    });
+
+    click(&ui, "add-edit");
+    set_clipboard("Pizza\r\nSushi\n\nRamen");
+    press_with(&ui, Key::Control, "v");
+    assert_eq!(ui.get_new_entry_text(), "Pizza\r\nSushi\n\nRamen");
+
+    press(&ui, Key::Return);
+    assert_eq!(*seen.borrow(), ["Pizza\r\nSushi\n\nRamen"]);
+    assert_eq!(ui.get_new_entry_text(), "");
+    let texts: Vec<String> = sorte_core::entries_from_lines(&seen.borrow()[0]).into_iter().map(|e| e.text).collect();
+    assert_eq!(texts, ["Pizza", "Sushi", "Ramen"]);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn shift_enter_breaks_the_line() {
+    let ui = test_window();
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&seen);
+    ui.on_add_entries(move |val| {
+        record.borrow_mut().push(val.to_string());
+        true
+    });
+
+    click(&ui, "add-edit");
+    press(&ui, "a");
+    press_with(&ui, Key::Shift, Key::Return);
+    assert_eq!(ui.get_new_entry_text(), "a\n");
+    assert!(seen.borrow().is_empty());
+
+    press(&ui, "b");
+    press(&ui, Key::Return);
+    assert_eq!(*seen.borrow(), ["a\nb"]);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn the_add_field_grows_to_five_lines() {
+    let ui = test_window();
+    let field_height = || {
+        settle();
+        ElementHandle::find_by_element_id(&ui, "MainWindow::add-edit")
+            .next()
+            .expect("MainWindow::add-edit")
+            .size()
+            .height
+    };
+
+    ui.set_new_entry_text("a".into());
+    assert_eq!(field_height(), 44.0);
+
+    ui.set_new_entry_text("a\nb\nc".into());
+    assert_eq!(field_height(), 84.0);
+
+    ui.set_new_entry_text("a\r\nb".into());
+    assert_eq!(field_height(), 64.0);
+
+    ui.set_new_entry_text("1\n2\n3\n4\n5\n6\n7".into());
+    assert_eq!(field_height(), 124.0);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn pasting_lines_adds_one_entry_per_line_in_one_undo_step() {
+    let h = wired_window();
+    click(&h.ui, "add-edit");
+    set_clipboard("Tacos\n\n  Gnocchi \n");
+    press_with(&h.ui, Key::Control, "v");
+    press(&h.ui, Key::Return);
+
+    let entries = h.ui.get_entries();
+    assert_eq!(entries.row_count(), 8);
+    let texts: Vec<String> = (0..entries.row_count()).map(|i| entries.row_data(i).unwrap().text.to_string()).collect();
+    assert!(texts.iter().any(|t| t == "Tacos"));
+    assert!(texts.iter().any(|t| t == "Gnocchi"));
+
+    h.ui.invoke_undo();
+    assert_eq!(h.ui.get_entries().row_count(), 6);
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn pasting_1200_mixed_lines_adds_one_entry_per_line_in_one_undo_step() {
+    let h = wired_window();
+    let mut pasted = String::new();
+    for i in 0..1200 {
+        let sep = match i % 3 {
+            0 => "\r\n",
+            1 => "\r",
+            _ => "\n",
+        };
+        if i == 5 {
+            pasted.push_str("\t  \r\n   \n");
+        }
+        let line = match i {
+            10 => "🍕 Pizza".to_owned(),
+            20 => "مرحبا".to_owned(),
+            _ => format!("  \tEntry {i} "),
+        };
+        pasted.push_str(&line);
+        pasted.push_str(sep);
+    }
+
+    click(&h.ui, "add-edit");
+    set_clipboard(&pasted);
+    press_with(&h.ui, Key::Control, "v");
+    press(&h.ui, Key::Return);
+
+    assert_eq!(h.ui.get_entries().row_count(), 1206);
+    assert_eq!(h.ui.get_new_entry_text(), "");
+
+    press(&h.ui, Key::Escape);
+    press_with(&h.ui, Key::Control, "z");
+    assert_eq!(h.ui.get_entries().row_count(), 6);
+    assert!(!h.ctrl.borrow().can_undo());
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn an_add_during_a_spin_keeps_the_text() {
+    let h = wired_window();
+    let _ = h.ctrl.borrow_mut().step_frame(
+        Instant::now(),
+        Viewport { width: 800, height: 600, scale: 1.0 },
+        "vello-cpu",
+        false,
+    );
+    h.ui.invoke_spin_or_stop();
+    assert!(h.ctrl.borrow().is_spinning());
+
+    click(&h.ui, "add-edit");
+    press(&h.ui, "x");
+    press(&h.ui, Key::Return);
+    assert_eq!(h.ui.get_new_entry_text(), "x");
+    assert_eq!(h.ui.get_entries().row_count(), 6);
 }

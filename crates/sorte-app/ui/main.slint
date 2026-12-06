@@ -8,6 +8,7 @@ import {
     Palette,
     Slider,
     Switch,
+    TextEdit,
     VerticalBox,
 } from "std-widgets.slint";
 
@@ -129,7 +130,19 @@ export component MainWindow inherits Window {
     // Side panel tabs (0 = Entries, 1 = Aspect, 2 = Results)
     in-out property <int> active-tab: 0;
     in-out property <string> new-entry-text: "";
+    private property <int> add-field-lines: line-count(root.new-entry-text);
     in property <string> entries-summary: "";
+
+    pure function line-count(text: string) -> int {
+        let lf = text.replace-all("\u{d}\n", "\n").replace-all("\u{d}", "\n");
+        lf.character-count - lf.replace-all("\n", "").character-count + 1
+    }
+
+    function submit-new-entries() {
+        if (root.add-entries(root.new-entry-text)) {
+            root.new-entry-text = "";
+        }
+    }
     in property <[EntryRow]> entries: [];
     in property <[HistoryRow]> history: [];
     private property <int> drag-from: -1;
@@ -204,7 +217,7 @@ export component MainWindow inherits Window {
     callback stage-pointer-cancel(float, float);
 
     callback commit-list-title(string);
-    callback add-entries(string);
+    callback add-entries(string) -> bool;
     callback toggle-entry-enabled(int);
     callback set-entry-text(int, string);
     callback step-entry-weight(int, int);
@@ -576,20 +589,27 @@ export component MainWindow inherits Window {
 
                             HorizontalLayout {
                                 spacing: 6px;
-                                add-edit := LineEdit {
+                                add-edit := TextEdit {
                                     horizontal-stretch: 1;
+                                    vertical-stretch: 0;
+                                    height: 44px + (min(root.add-field-lines, 5) - 1) * 20px;
+                                    wrap: no-wrap;
                                     text <=> root.new-entry-text;
                                     placeholder-text: @tr("Add entry or paste lines…");
-                                    accepted(val) => {
-                                        root.add-entries(val);
-                                        root.new-entry-text = "";
+                                    key-pressed(ev) => {
+                                        if (ev.text == Key.Return && !ev.modifiers.shift) {
+                                            root.submit-new-entries();
+                                            return accept;
+                                        }
+                                        return reject;
                                     }
                                 }
-                                Button {
-                                    text: "+";
-                                    clicked => {
-                                        root.add-entries(root.new-entry-text);
-                                        root.new-entry-text = "";
+                                VerticalLayout {
+                                    alignment: start;
+                                    Button {
+                                        text: "+";
+                                        height: 44px;
+                                        clicked => { root.submit-new-entries(); }
                                     }
                                 }
                             }

@@ -499,12 +499,14 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
         let weak = ui.as_weak();
         let c = Rc::clone(ctrl);
         ui.on_add_entries(move |val| {
-            let Some(win) = weak.upgrade() else { return };
+            let Some(win) = weak.upgrade() else { return false };
             let mut ctrl = c.borrow_mut();
-            if ctrl.add_entries_from_input(&val) {
-                sync_ui(&win, &ctrl);
+            let added = ctrl.add_entries_from_input(&val);
+            sync_ui(&win, &ctrl);
+            if added {
                 request_draw(&win);
             }
+            added
         });
     }
 
