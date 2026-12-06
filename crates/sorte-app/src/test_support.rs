@@ -1,23 +1,47 @@
-//! Constructors shared by the unit tests of this crate.
+//! Constructors and test helpers shared by the unit tests of this crate.
 
+#[cfg(unix)]
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use chrono::{DateTime, TimeZone, Utc};
 use sorte_audio::AudioController;
 use sorte_store::{AppPaths, Store};
 use tempfile::TempDir;
 
-use crate::controller::AppController;
+use crate::controller::{AppController, ControllerInit};
 use crate::fonts::bundled_assets;
+use crate::notices::Warning;
+
+/// Fixed UTC instant used when startup or recovery stamps corrupt backups in tests.
+pub(crate) fn fixed_now() -> DateTime<Utc> {
+    Utc.with_ymd_and_hms(2026, 12, 5, 10, 15, 0).unwrap()
+}
 
 /// A store whose config and data folders live inside `dir`.
 pub(crate) fn open_store(dir: &TempDir) -> Store {
     Store::open(AppPaths::with_dirs(dir.path().join("cfg"), dir.path().join("data"))).expect("open store")
 }
 
+/// Builds a [`ControllerInit`] from `store` with startup recovery at [`fixed_now`].
+pub(crate) fn test_init(store: Store) -> ControllerInit {
+    let startup = store.load_at_startup(fixed_now(), None);
+    let assets = bundled_assets().expect("bundled assets");
+    ControllerInit { store, startup, audio: AudioController::silent(), assets }
+}
+
 /// A controller on `store`, with silent audio and the bundled fonts.
 pub(crate) fn ctrl_with(store: Store) -> AppController {
-    let assets = bundled_assets().expect("bundled assets");
-    AppController::new(store, AudioController::silent(), assets, Instant::now()).expect("init controller")
+    AppController::new(test_init(store), Instant::now())
+}
+
+/// Active notice warnings in display order.
+pub(crate) fn warnings(ctrl: &AppController) -> Vec<Warning> {
+    ctrl.notices().iter().map(|n| n.warning.clone()).collect()
 }
 
 /// A controller on a fresh temporary folder, with silent audio and the bundled fonts, and the
@@ -28,4 +52,38 @@ pub(crate) fn test_controller() -> (TempDir, AppController, Instant) {
     let store = open_store(&dir);
     let ctrl = ctrl_with(store);
     (dir, ctrl, Instant::now())
+}
+
+/// Restores directory/file permissions on drop so `TempDir` cleanup succeeds after failed assertions.
+#[cfg(unix)]
+pub(crate) struct PermissionsGuard {
+    path: PathBuf,
+    previous: fs::Permissions,
+}
+
+#[cfg(unix)]
+impl PermissionsGuard {
+    pub(crate) fn set_mode(path: &Path, mode: u32) -> Self {
+        let previous = fs::metadata(path).expect("read permissions").permissions();
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set permissions");
+        Self { path: path.to_path_buf(), previous }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for PermissionsGuard {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(&self.path, self.previous.clone());
+    }
+}
+
+/// Returns `true` when permissions can be bypassed (e.g. root), so permission tests can skip cleanly.
+#[cfg(unix)]
+pub(crate) fn permissions_are_ignored(dir: &Path) -> bool {
+    let probe = dir.join("probe");
+    let created = fs::write(&probe, b"").is_ok();
+    if created {
+        let _ = fs::remove_file(&probe);
+    }
+    created
 }

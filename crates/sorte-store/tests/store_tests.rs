@@ -734,3 +734,33 @@ fn a_list_that_fails_validation_is_reported_and_dropped() {
     worker.flush().expect("nothing left to write");
     assert!(!store.paths().list_path(id).exists());
 }
+
+#[test]
+fn open_falls_back_to_the_default_folder_for_the_session() {
+    let dir = TempDir::new().expect("tempdir");
+    let config = dir.path().join("config");
+    let default_data = dir.path().join("default");
+    fs::create_dir_all(&config).expect("create config dir");
+
+    let blocker = dir.path().join("blocker");
+    fs::write(&blocker, b"not a directory").expect("write blocker file");
+    let unusable = blocker.join("Sorte");
+
+    let helper = AppPaths::with_dirs(&config, &default_data);
+    helper.set_custom_data_dir(Some(&unusable)).expect("write custom pointer");
+    let pointer_bytes = fs::read(helper.data_dir_override_path()).expect("read pointer");
+
+    let (store, issue) =
+        Store::open_with_fallback(config.clone(), default_data.clone(), fixed_now()).expect("fallback open");
+    assert_eq!(store.paths().data_dir(), default_data.as_path());
+    assert!(matches!(issue, Some(DataDirIssue::Unavailable { ref path, .. }) if *path == unusable), "got {issue:?}");
+    assert_eq!(fs::read(helper.data_dir_override_path()).expect("pointer preserved"), pointer_bytes);
+
+    let creatable = dir.path().join("custom");
+    helper.set_custom_data_dir(Some(&creatable)).expect("write creatable pointer");
+    let (custom_store, custom_issue) =
+        Store::open_with_fallback(config, default_data, fixed_now()).expect("custom open");
+    assert_eq!(custom_store.paths().data_dir(), creatable.as_path());
+    assert_eq!(custom_issue, None);
+    assert!(creatable.join("lists").is_dir());
+}

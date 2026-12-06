@@ -7,7 +7,10 @@ use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use sorte_core::{AssetRef, ListDoc, ListId};
 
-use crate::{AppPaths, AppSettings, StoreError, parse_and_migrate_list, write_atomic, write_json_atomic};
+use crate::{
+    AppPaths, AppSettings, DataDirIssue, FailureKind, StoreError, parse_and_migrate_list, write_atomic,
+    write_json_atomic,
+};
 
 /// Lightweight metadata describing one saved list found during directory scanning.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,6 +141,40 @@ impl Store {
     /// Opens the store at the OS default location (honoring `data-dir.json` when present).
     pub fn open_default() -> Result<Self, StoreError> {
         Self::open(AppPaths::resolve()?)
+    }
+
+    /// Opens the store resolved from `data-dir.json` or falls back to the OS default data folder.
+    ///
+    /// If `data-dir.json` is damaged or unreadable it is handled via
+    /// [`AppPaths::from_config_or_default_data`]; if it points to an unusable custom folder, this
+    /// opens the default folder for the session without altering `data-dir.json` and returns
+    /// [`DataDirIssue::Unavailable`].
+    pub fn open_or_default(now: DateTime<Utc>) -> Result<(Self, Option<DataDirIssue>), StoreError> {
+        let project = crate::paths::project_dirs()?;
+        Self::open_with_fallback(project.config_dir().to_path_buf(), project.data_dir().to_path_buf(), now)
+    }
+
+    /// Testable core of [`Store::open_or_default`] taking explicit OS directories.
+    pub fn open_with_fallback(
+        config_dir: PathBuf,
+        default_data_dir: PathBuf,
+        now: DateTime<Utc>,
+    ) -> Result<(Self, Option<DataDirIssue>), StoreError> {
+        let (paths, issue) = AppPaths::from_config_or_default_data(config_dir.clone(), default_data_dir.clone(), now);
+        let target_dir = paths.data_dir().to_path_buf();
+        let custom_target = target_dir != default_data_dir;
+        match Self::open(paths) {
+            Ok(store) => Ok((store, issue)),
+            Err(err) if custom_target => {
+                let kind = match err.failure_kind() {
+                    FailureKind::Io(k) => k,
+                    _ => std::io::ErrorKind::Other,
+                };
+                let default_store = Self::open(AppPaths::with_dirs(config_dir, default_data_dir))?;
+                Ok((default_store, Some(DataDirIssue::Unavailable { path: target_dir, kind })))
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Paths managed by this store.

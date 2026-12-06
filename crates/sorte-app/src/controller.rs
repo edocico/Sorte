@@ -23,9 +23,11 @@ use sorte_store::{
 };
 
 use crate::locale::{UiLanguage, resolve_language};
-use crate::notices::{Notice, Notices, Warning};
+use crate::notices::{Notice, Notices, startup_warnings};
 use crate::registry::PickerRegistry;
 use crate::undo::UndoHistory;
+use sorte_store::SettingsIssue;
+use sorte_store::StartupReport;
 
 const STARTER_ITEMS: [&str; 6] = ["Pizza", "Sushi", "Pasta", "Hamburger", "Insalata", "Ramen"];
 
@@ -91,11 +93,24 @@ enum SliderPreview {
     PickerSetting { key: String, value: Value },
 }
 
+/// Dependencies and startup recovery state passed into [`AppController::new`].
+pub struct ControllerInit {
+    /// Opened store backing persistence.
+    pub store: Store,
+    /// Non-fatal startup recovery report (`settings`, `lists`, issues).
+    pub startup: StartupReport,
+    /// Audio controller initialized from startup settings.
+    pub audio: sorte_audio::AudioController,
+    /// Bundled font and picker assets.
+    pub assets: Assets,
+}
+
 /// Controller owning application state, persistence, audio, and picker lifecycle.
 pub struct AppController {
     store: Store,
     autosave: AutosaveWorker,
     app_settings: AppSettings,
+    persist_settings: bool,
     /// The OS's language, which the "System" language preference follows.
     os_language: UiLanguage,
     summaries: ListSummaries,
@@ -127,48 +142,45 @@ pub struct AppController {
 }
 
 impl AppController {
-    /// Loads settings and lists from `store` (creating a starter list on first run) and builds the controller.
-    pub fn new(
-        store: Store,
-        audio: sorte_audio::AudioController,
-        assets: Assets,
-        now: Instant,
-    ) -> Result<Self, StoreError> {
-        let mut app_settings = store.load_settings()?;
-        let scan = store.scan_lists()?;
+    /// Builds the controller from startup recovery results, never failing on corrupt files or read-only storage.
+    pub fn new(init: ControllerInit, now: Instant) -> Self {
+        let ControllerInit { store, startup, audio, assets } = init;
+        let mut app_settings = startup.settings.clone();
+        let persist_settings = startup.settings_issue.as_ref().is_none_or(SettingsIssue::allows_saving);
 
         let mut notices = Notices::default();
-        if !scan.corrupt.is_empty() {
-            notices.push(Warning::ListsSkipped { count: scan.corrupt.len() });
+        for warning in startup_warnings(&startup, &store.paths().lists_dir()) {
+            notices.push(warning);
         }
+
+        let autosave = AutosaveWorker::new(store.clone());
 
         let doc = if let Some(active_id) = app_settings.active_list_id
             && let Ok(loaded) = store.load_list(active_id)
         {
             loaded
-        } else if let Some(first) = scan.lists.first()
+        } else if let Some(first) = startup.lists.first()
             && let Ok(loaded) = store.load_list(first.id)
         {
             loaded
         } else {
             let starter = starter_list();
-            store.save_list(&starter)?;
+            autosave.schedule_list(starter.clone());
             starter
         };
 
         app_settings.active_list_id = Some(doc.id);
-        store.save_settings(&app_settings)?;
 
-        let mut summaries = ListSummaries::new(scan.lists);
+        let mut summaries = ListSummaries::new(startup.lists);
         summaries.upsert(ListSummary::from_doc(&doc));
-        let autosave = AutosaveWorker::new(store.clone());
         let registry = PickerRegistry::default();
         let picker = registry.instantiate_or_default(&doc.picker);
 
-        Ok(Self {
+        let ctrl = Self {
             store,
             autosave,
             app_settings,
+            persist_settings,
             os_language: UiLanguage::En,
             summaries,
             doc,
@@ -193,7 +205,9 @@ impl AppController {
             active_spin: None,
             pending_result: None,
             slider_preview: None,
-        })
+        };
+        ctrl.save_settings_later();
+        ctrl
     }
 
     /// Returns the currently active [`ListDoc`].
@@ -900,13 +914,13 @@ impl AppController {
     pub fn set_pref_theme(&mut self, theme: ThemeMode) {
         self.app_settings.theme = theme;
         self.scene_dirty = true;
-        self.autosave.schedule_settings(self.app_settings.clone());
+        self.save_settings_later();
     }
 
     /// Updates global language preference.
     pub fn set_pref_language(&mut self, lang: Language) {
         self.app_settings.language = lang;
-        self.autosave.schedule_settings(self.app_settings.clone());
+        self.save_settings_later();
     }
 
     /// Previews master audio volume (`0.0..=1.0`) while dragging without scheduling a save.
@@ -917,7 +931,7 @@ impl AppController {
     /// Updates master audio volume (`0.0..=1.0`) and schedules a settings save.
     pub fn set_pref_volume(&mut self, volume: f32) {
         self.apply_pref_volume(volume);
-        self.autosave.schedule_settings(self.app_settings.clone());
+        self.save_settings_later();
     }
 
     fn apply_pref_volume(&mut self, volume: f32) {
@@ -929,7 +943,7 @@ impl AppController {
     /// Updates reduce-motion preference.
     pub fn set_pref_reduce_motion(&mut self, reduce: bool) {
         self.app_settings.reduce_motion = reduce;
-        self.autosave.schedule_settings(self.app_settings.clone());
+        self.save_settings_later();
     }
 
     /// Previews audio latency calibration offset (`-100..=100` ms) while dragging without scheduling a save.
@@ -940,7 +954,7 @@ impl AppController {
     /// Updates audio latency calibration offset (`-100..=100` ms) and schedules a settings save.
     pub fn set_pref_trim_ms(&mut self, trim_ms: i32) {
         self.apply_pref_trim_ms(trim_ms);
-        self.autosave.schedule_settings(self.app_settings.clone());
+        self.save_settings_later();
     }
 
     fn apply_pref_trim_ms(&mut self, trim_ms: i32) {
@@ -953,6 +967,12 @@ impl AppController {
     pub fn set_window_size(&mut self, width: u32, height: u32) {
         if width > 0 && height > 0 {
             self.app_settings.window_size = Some(WindowSize { width, height });
+            self.save_settings_later();
+        }
+    }
+
+    fn save_settings_later(&self) {
+        if self.persist_settings {
             self.autosave.schedule_settings(self.app_settings.clone());
         }
     }
@@ -1127,7 +1147,7 @@ impl AppController {
         self.scene_dirty = true;
         self.app_settings.active_list_id = Some(self.doc.id);
         self.touch_summary();
-        self.autosave.schedule_settings(self.app_settings.clone());
+        self.save_settings_later();
     }
 
     fn touch_summary(&mut self) {
@@ -1168,6 +1188,8 @@ mod tests {
     use std::time::Duration;
 
     use sorte_pickers::LocalizedStr;
+
+    use crate::notices::Warning;
 
     use super::*;
     use crate::test_support::test_controller;
@@ -1635,5 +1657,81 @@ mod tests {
 
         ctrl.delete_list(b, now).expect("delete B");
         assert_eq!(titles(&ctrl), ["A2"]);
+    }
+
+    #[test]
+    fn damaged_settings_start_with_defaults_and_a_notice() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::test_support::open_store(&dir);
+        std::fs::write(store.paths().settings_path(), b"{oops").expect("write damaged settings");
+
+        let ctrl = crate::test_support::ctrl_with(store.clone());
+        assert_eq!(ctrl.app_settings(), &AppSettings { active_list_id: Some(ctrl.doc().id), ..AppSettings::default() });
+        let backup = store.paths().data_dir().join("settings.json.corrupt-20261205T101500Z");
+        assert_eq!(crate::test_support::warnings(&ctrl), [Warning::SettingsReset { kept_as: Some(backup.clone()) }]);
+        assert_eq!(std::fs::read(&backup).expect("read backup"), b"{oops");
+
+        ctrl.flush_storage().expect("flush settings");
+        let saved = store.load_settings().expect("reload saved settings");
+        assert_eq!(saved.active_list_id, Some(ctrl.doc().id));
+    }
+
+    #[test]
+    fn unreadable_settings_are_never_overwritten() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::test_support::open_store(&dir);
+        std::fs::create_dir(store.paths().settings_path()).expect("settings path as dir");
+
+        let mut ctrl = crate::test_support::ctrl_with(store.clone());
+        assert!(matches!(crate::test_support::warnings(&ctrl).as_slice(), [Warning::SettingsUnreadable { .. }]));
+
+        ctrl.set_pref_theme(ThemeMode::Dark);
+        ctrl.flush_storage().expect("flush skips disabled settings save");
+        assert!(store.paths().settings_path().is_dir());
+        let has_corrupt = std::fs::read_dir(store.paths().data_dir())
+            .expect("read data dir")
+            .filter_map(Result::ok)
+            .any(|e| e.file_name().to_string_lossy().contains("settings.json.corrupt-"));
+        assert!(!has_corrupt);
+    }
+
+    #[test]
+    fn damaged_list_files_are_set_aside_and_newer_ones_left_in_place() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::test_support::open_store(&dir);
+        let lists_dir = store.paths().lists_dir();
+        let a_id = ListId::random();
+        let b_id = ListId::random();
+        std::fs::write(lists_dir.join(format!("{a_id}.json")), b"{oops").expect("write damaged list");
+        std::fs::write(lists_dir.join(format!("{b_id}.json")), b"{\"schema\":99}").expect("write newer list");
+
+        let ctrl = crate::test_support::ctrl_with(store);
+        assert_eq!(
+            crate::test_support::warnings(&ctrl),
+            [Warning::ListsSetAside { count: 1, folder: lists_dir.clone() }, Warning::ListsSkipped { count: 1 },]
+        );
+        let backup = lists_dir.join(format!("{a_id}.json.corrupt-20261205T101500Z"));
+        assert_eq!(std::fs::read(&backup).expect("read set-aside list"), b"{oops");
+        assert_eq!(std::fs::read(lists_dir.join(format!("{b_id}.json"))).expect("newer untouched"), b"{\"schema\":99}");
+        assert_eq!(ctrl.summaries().len(), 1);
+        assert_eq!(ctrl.summaries()[0].title, "Pranzo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_data_folder_does_not_stop_startup() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::test_support::open_store(&dir);
+        let data_dir = store.paths().data_dir().to_path_buf();
+        let lists_dir = store.paths().lists_dir();
+        let _lists_guard = crate::test_support::PermissionsGuard::set_mode(&lists_dir, 0o555);
+        let _data_guard = crate::test_support::PermissionsGuard::set_mode(&data_dir, 0o555);
+        if crate::test_support::permissions_are_ignored(&data_dir) {
+            return;
+        }
+
+        let ctrl = crate::test_support::ctrl_with(store);
+        assert_eq!(ctrl.doc().title, "Pranzo");
+        assert!(ctrl.flush_storage().is_err());
     }
 }

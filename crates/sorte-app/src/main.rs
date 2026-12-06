@@ -21,6 +21,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
+use chrono::Utc;
 use kurbo::Point;
 use slint::wgpu_30::WGPUConfiguration;
 use slint::winit_030::WinitWindowAccessor;
@@ -38,10 +39,10 @@ use sorte_pickers::{PointerEvent, PointerPhase, Viewport};
 use sorte_stage::{CpuStage, GpuConfig, StageConfig, VelloStage, init_gpu};
 use sorte_store::{Language, Store, ThemeMode};
 
-use crate::controller::{AppController, PickerFieldKind};
+use crate::controller::{AppController, ControllerInit, PickerFieldKind};
 use crate::fonts::bundled_assets;
 use crate::locale::UiLanguage;
-use crate::notices::{Notice, Warning};
+use crate::notices::{Notice, Reason, Warning};
 
 mod slint_ui {
     #![allow(missing_docs, missing_debug_implementations, clippy::all)]
@@ -169,17 +170,18 @@ fn run() -> anyhow::Result<()> {
         select_cpu_backend(cli.renderer.as_deref())?;
     }
 
-    let store = Store::open_default().context("open Sorte store")?;
-    let initial_settings = store.load_settings().unwrap_or_default();
+    let now_utc = Utc::now();
+    let (store, dir_issue) = Store::open_or_default(now_utc).context("open Sorte store")?;
+    let startup = store.load_at_startup(now_utc, dir_issue);
     let (audio, audio_err) =
-        AudioController::new_best_effort(f64::from(initial_settings.audio_trim_ms), initial_settings.master_volume);
+        AudioController::new_best_effort(f64::from(startup.settings.audio_trim_ms), startup.settings.master_volume);
     if let Some(err) = audio_err {
         eprintln!("audio unavailable ({err}); continuing muted");
     }
 
     let assets = bundled_assets().context("load bundled fonts")?;
     let now = Instant::now();
-    let mut ctrl = AppController::new(store, audio, assets, now).context("initialize controller")?;
+    let mut ctrl = AppController::new(ControllerInit { store, startup, audio, assets }, now);
     ctrl.set_os_language(locale::os_language());
     if cli.overlay {
         ctrl.set_debug_overlay(true);
@@ -1222,22 +1224,70 @@ fn count_i32(n: usize) -> i32 {
     i32::try_from(n).unwrap_or(i32::MAX)
 }
 
+fn io_reason(reason: Reason) -> IoReason {
+    match reason {
+        Reason::Other => IoReason::Other,
+        Reason::PermissionDenied => IoReason::PermissionDenied,
+        Reason::ReadOnly => IoReason::ReadOnly,
+        Reason::DiskFull => IoReason::DiskFull,
+        Reason::Missing => IoReason::Missing,
+        Reason::Damaged => IoReason::Damaged,
+    }
+}
+
 fn notice_row(notice: &Notice) -> NoticeRow {
-    match notice.warning {
-        Warning::ListsSkipped { count } => NoticeRow {
-            id: notice.id as i32,
-            kind: NoticeKind::ListsSkipped,
-            count: count_i32(count),
-            path: SharedString::default(),
-            subject: SharedString::default(),
-            reason: IoReason::Other,
-            dismissible: true,
+    let base = NoticeRow {
+        id: notice.id as i32,
+        kind: NoticeKind::ListsSkipped,
+        count: 0,
+        path: SharedString::default(),
+        subject: SharedString::default(),
+        reason: IoReason::Other,
+        dismissible: true,
+    };
+    match &notice.warning {
+        Warning::ListsSkipped { count } => {
+            NoticeRow { kind: NoticeKind::ListsSkipped, count: count_i32(*count), ..base }
+        }
+        Warning::SettingsReset { kept_as } => NoticeRow {
+            kind: NoticeKind::SettingsReset,
+            path: kept_as.as_ref().map(|p| SharedString::from(p.display().to_string())).unwrap_or_default(),
+            ..base
+        },
+        Warning::SettingsUnreadable { reason } => {
+            NoticeRow { kind: NoticeKind::SettingsUnreadable, reason: io_reason(*reason), ..base }
+        }
+        Warning::DataFolderReset { kept_as, reason } => NoticeRow {
+            kind: NoticeKind::DataFolderReset,
+            path: kept_as.as_ref().map(|p| SharedString::from(p.display().to_string())).unwrap_or_default(),
+            reason: io_reason(*reason),
+            ..base
+        },
+        Warning::DataFolderUnavailable { folder, reason } => NoticeRow {
+            kind: NoticeKind::DataFolderReset,
+            path: SharedString::from(folder.display().to_string()),
+            reason: io_reason(*reason),
+            ..base
+        },
+        Warning::ListsSetAside { count, folder } => NoticeRow {
+            kind: NoticeKind::ListsSetAside,
+            count: count_i32(*count),
+            path: SharedString::from(folder.display().to_string()),
+            ..base
+        },
+        Warning::OpenFailed { path, reason } => NoticeRow {
+            kind: NoticeKind::OpenFailed,
+            path: SharedString::from(path.display().to_string()),
+            reason: io_reason(*reason),
+            ..base
         },
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use super::*;
 
     #[test]
@@ -1250,5 +1300,34 @@ mod tests {
         assert_eq!(row.subject, "");
         assert_eq!(row.reason, IoReason::Other);
         assert!(row.dismissible);
+    }
+
+    #[test]
+    fn notice_rows_carry_paths_and_reasons() {
+        let reset = notice_row(&Notice {
+            id: 1,
+            warning: Warning::SettingsReset { kept_as: Some(PathBuf::from("/d/settings.json.corrupt-x")) },
+        });
+        assert_eq!(reset.kind, NoticeKind::SettingsReset);
+        assert_eq!(reset.path, "/d/settings.json.corrupt-x");
+
+        let open = notice_row(&Notice {
+            id: 2,
+            warning: Warning::OpenFailed { path: PathBuf::from("/d/lists"), reason: Reason::DiskFull },
+        });
+        assert_eq!(open.kind, NoticeKind::OpenFailed);
+        assert_eq!(open.path, "/d/lists");
+        assert_eq!(open.reason, IoReason::DiskFull);
+
+        let unavailable = notice_row(&Notice {
+            id: 3,
+            warning: Warning::DataFolderUnavailable {
+                folder: PathBuf::from("/mnt/usb/Sorte"),
+                reason: Reason::PermissionDenied,
+            },
+        });
+        assert_eq!(unavailable.kind, NoticeKind::DataFolderReset);
+        assert_eq!(unavailable.path, "/mnt/usb/Sorte");
+        assert_eq!(unavailable.reason, IoReason::PermissionDenied);
     }
 }

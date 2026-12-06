@@ -32,6 +32,13 @@ pub enum DataDirIssue {
         /// Why reading failed.
         kind: std::io::ErrorKind,
     },
+    /// The custom folder named by `data-dir.json` could not be created, so Sorte uses the default folder for the session.
+    Unavailable {
+        /// Custom folder path named in `data-dir.json`.
+        path: PathBuf,
+        /// Why opening/creating that folder failed.
+        kind: std::io::ErrorKind,
+    },
 }
 
 /// Resolved configuration and data directories for Sorte.
@@ -162,7 +169,7 @@ impl AppPaths {
 }
 
 /// The OS standard directories for Sorte's app id.
-fn project_dirs() -> Result<ProjectDirs, StoreError> {
+pub(crate) fn project_dirs() -> Result<ProjectDirs, StoreError> {
     ProjectDirs::from("io.github.edocico", "", "Sorte").ok_or(StoreError::NoProjectDirs)
 }
 
