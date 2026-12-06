@@ -21,6 +21,7 @@ use sorte_stage::{DebugStats, draw_debug_overlay};
 use sorte_store::{AppSettings, AutosaveWorker, Language, ListSummary, Store, StoreError, ThemeMode, WindowSize};
 
 use crate::locale::{UiLanguage, resolve_language};
+use crate::notices::{Notice, Notices, Warning};
 use crate::registry::PickerRegistry;
 use crate::undo::UndoHistory;
 
@@ -116,7 +117,7 @@ pub struct AppController {
     show_debug_overlay: bool,
     dropped_frames: u32,
     hover_label: Option<String>,
-    status_banner: Option<String>,
+    notices: Notices,
 
     active_spin: Option<ActiveSpin>,
     pending_result: Option<PendingResult>,
@@ -134,11 +135,10 @@ impl AppController {
         let mut app_settings = store.load_settings()?;
         let scan = store.scan_lists()?;
 
-        let status_banner = if scan.corrupt.is_empty() {
-            None
-        } else {
-            Some(format!("{} corrupt list file(s) ignored", scan.corrupt.len()))
-        };
+        let mut notices = Notices::default();
+        if !scan.corrupt.is_empty() {
+            notices.push(Warning::ListsSkipped { count: scan.corrupt.len() });
+        }
 
         let doc = if let Some(active_id) = app_settings.active_list_id
             && let Ok(loaded) = store.load_list(active_id)
@@ -186,7 +186,7 @@ impl AppController {
             show_debug_overlay: false,
             dropped_frames: 0,
             hover_label: None,
-            status_banner,
+            notices,
             active_spin: None,
             pending_result: None,
             slider_preview: None,
@@ -238,9 +238,14 @@ impl AppController {
         self.hover_label.as_deref()
     }
 
-    /// Returns a non-fatal startup/store status warning, if any.
-    pub fn status_banner(&self) -> Option<&str> {
-        self.status_banner.as_deref()
+    /// Returns active non-fatal notices in display order.
+    pub fn notices(&self) -> &[Notice] {
+        self.notices.as_slice()
+    }
+
+    /// Dismisses the notice with `id`, returning whether one was removed.
+    pub fn dismiss_notice(&mut self, id: u32) -> bool {
+        self.notices.dismiss(id)
     }
 
     /// Sets F12 debug overlay visibility and requests a redraw.
@@ -1573,5 +1578,19 @@ mod tests {
         let after_release = ctrl.store.load_settings().expect("reload settings");
         assert_eq!(after_release.master_volume, 0.3);
         assert_eq!(after_release.audio_trim_ms, 40);
+    }
+
+    #[test]
+    fn list_files_left_in_place_are_counted_in_one_notice() {
+        let (_dir, clean_ctrl, _now) = test_controller();
+        assert!(clean_ctrl.notices().is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = crate::test_support::open_store(&dir);
+        let bad_path = store.paths().lists_dir().join(format!("{}.json", ListId::random()));
+        std::fs::write(&bad_path, b"{\"schema\":99}").expect("write newer-schema list");
+
+        let ctrl = crate::test_support::ctrl_with(store);
+        assert_eq!(ctrl.notices(), &[Notice { id: 1, warning: Warning::ListsSkipped { count: 1 } }]);
     }
 }

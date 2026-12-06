@@ -60,6 +60,40 @@ export struct SchemaFieldRow {
     choices: [ChoiceOption],
 }
 
+export enum NoticeKind {
+    lists-skipped,
+    settings-reset,
+    settings-unreadable,
+    data-folder-reset,
+    lists-set-aside,
+    open-failed,
+    settings-save-failed,
+    list-save-failed,
+    list-delete-failed,
+    too-few-entries,
+    too-many-entries,
+    picker-refused,
+}
+
+export enum IoReason {
+    other,
+    permission-denied,
+    read-only,
+    disk-full,
+    missing,
+    damaged,
+}
+
+export struct NoticeRow {
+    id: int,
+    kind: NoticeKind,
+    count: int,
+    path: string,
+    subject: string,
+    reason: IoReason,
+    dismissible: bool,
+}
+
 /// Design tokens for colours, radii, and synchronized motion timing (CLAUDE.md § UI).
 export global Tokens {
     // 0 System, 1 Light, 2 Dark (the pref-theme indices); written only by apply-appearance.
@@ -87,6 +121,114 @@ export global Tokens {
     out property <color> text-primary: is-dark ? #eef2f8 : #161920;
     out property <color> text-muted: is-dark ? #9ca6b8 : #5a6475;
     out property <color> accent: #2f76e0;
+    out property <color> notice-bg: is-dark ? #2b2116e8 : #fff4e0f0;
+    out property <color> notice-border: #f5a623;
+    out property <color> notice-text: is-dark ? #ffe2b3 : #4a3000;
+}
+
+component NoticeBanner inherits Rectangle {
+    in property <NoticeRow> notice;
+    callback dismiss();
+
+    pure function reason-text(r: IoReason) -> string {
+        if (r == IoReason.permission-denied) {
+            return @tr("permission denied");
+        }
+        if (r == IoReason.read-only) {
+            return @tr("the disk is read-only");
+        }
+        if (r == IoReason.disk-full) {
+            return @tr("the disk is full");
+        }
+        if (r == IoReason.missing) {
+            return @tr("the file or folder is missing");
+        }
+        if (r == IoReason.damaged) {
+            return @tr("the file is damaged");
+        }
+        return @tr("unexpected error");
+    }
+
+    pure function message() -> string {
+        if (root.notice.kind == NoticeKind.lists-skipped) {
+            return @tr("{n} list file couldn't be opened and was left untouched." | "{n} list files couldn't be opened and were left untouched." % root.notice.count);
+        }
+        if (root.notice.kind == NoticeKind.lists-set-aside) {
+            return @tr("{n} damaged list was set aside in {}." | "{n} damaged lists were set aside in {}." % root.notice.count, root.notice.path);
+        }
+        if (root.notice.kind == NoticeKind.settings-reset) {
+            if (root.notice.path != "") {
+                return @tr("Your preferences were damaged and have been reset. The old file was kept as {}.", root.notice.path);
+            }
+            return @tr("Your preferences were damaged and have been reset. The old file was left untouched, so preference changes won't be saved until Sorte restarts.");
+        }
+        if (root.notice.kind == NoticeKind.settings-unreadable) {
+            return @tr("Couldn't read your preferences ({}), so Sorte is using the defaults and won't save preference changes until it restarts.", root.reason-text(root.notice.reason));
+        }
+        if (root.notice.kind == NoticeKind.data-folder-reset) {
+            if (root.notice.path != "") {
+                if (root.notice.reason == IoReason.damaged) {
+                    return @tr("The data folder setting was damaged, so Sorte is using its default folder. The old setting was kept as {}.", root.notice.path);
+                }
+                return @tr("Couldn't use the data folder {} ({}), so Sorte is using its default folder for this session.", root.notice.path, root.reason-text(root.notice.reason));
+            }
+            return @tr("Couldn't read the data folder setting ({}), so Sorte is using its default folder.", root.reason-text(root.notice.reason));
+        }
+        if (root.notice.kind == NoticeKind.open-failed) {
+            return @tr("Couldn't open {}: {}.", root.notice.path, root.reason-text(root.notice.reason));
+        }
+        if (root.notice.kind == NoticeKind.settings-save-failed) {
+            return @tr("Couldn't save your preferences: {}. Sorte will keep trying.", root.reason-text(root.notice.reason));
+        }
+        if (root.notice.kind == NoticeKind.list-save-failed) {
+            return @tr("Couldn't save the list \"{}\": {}. Sorte will keep trying.", root.notice.subject, root.reason-text(root.notice.reason));
+        }
+        if (root.notice.kind == NoticeKind.list-delete-failed) {
+            return @tr("Couldn't delete the list \"{}\": {}.", root.notice.subject, root.reason-text(root.notice.reason));
+        }
+        if (root.notice.kind == NoticeKind.too-few-entries) {
+            return @tr("At least {n} active entry required" | "At least {n} active entries required" % root.notice.count);
+        }
+        if (root.notice.kind == NoticeKind.too-many-entries) {
+            return @tr("At most {n} active entry allowed" | "At most {n} active entries allowed" % root.notice.count);
+        }
+        if (root.notice.kind == NoticeKind.picker-refused) {
+            return @tr("This picker can't use this list");
+        }
+        return "";
+    }
+
+    background: Tokens.notice-bg;
+    border-radius: Tokens.radius-sm;
+    border-width: 1px;
+    border-color: Tokens.notice-border;
+    height: layout.preferred-height;
+
+    TouchArea { }
+
+    layout := HorizontalLayout {
+        padding: 8px;
+        spacing: 10px;
+        alignment: stretch;
+
+        Text {
+            horizontal-stretch: 1;
+            min-width: 0px;
+            wrap: word-wrap;
+            text: root.message();
+            color: Tokens.notice-text;
+            font-size: 12px;
+            vertical-alignment: center;
+        }
+
+        if root.notice.dismissible: VerticalLayout {
+            alignment: center;
+            Button {
+                text: @tr("Close");
+                clicked => { root.dismiss(); }
+            }
+        }
+    }
 }
 
 export component MainWindow inherits Window {
@@ -121,7 +263,7 @@ export component MainWindow inherits Window {
     in property <bool> can-undo: false;
     in property <bool> can-redo: false;
     in property <string> hover-label: "";
-    in property <string> status-banner: "";
+    in property <[NoticeRow]> notices: [];
     in property <string> backend-badge: "vello";
 
     // Side panel tabs (0 = Entries, 1 = Aspect, 2 = Results)
@@ -237,6 +379,7 @@ export component MainWindow inherits Window {
     callback set-picker-float(string, float);
     callback set-picker-choice(string, string);
     callback set-sound-enabled(int, bool);
+    callback dismiss-notice(int);
     callback clear-history();
 
     callback result-action(int); // 0=Done, 1=HideChoice, 2=HideAllInstances, 3=AddCount
@@ -511,21 +654,19 @@ export component MainWindow inherits Window {
                         }
                     }
 
-                    if root.status-banner != "": Rectangle {
-                        x: 16px;
+                    if root.notices.length > 0: notice-stack := VerticalLayout {
+                        width: min(parent.width - 32px, 480px);
+                        x: parent.width - self.width - 16px;
                         y: 16px;
-                        height: 32px;
-                        width: status-txt.preferred-width + 24px;
-                        border-radius: Tokens.radius-sm;
-                        background: #2b2116e8;
-                        border-width: 1px;
-                        border-color: #f5a623;
-                        status-txt := Text {
-                            text: root.status-banner;
-                            color: #ffe2b3;
-                            font-size: 12px;
-                            horizontal-alignment: center;
-                            vertical-alignment: center;
+                        height: self.preferred-height;
+                        spacing: 8px;
+
+                        for n in root.notices: notice-banner := NoticeBanner {
+                            notice: n;
+                            dismiss => {
+                                root.dismiss-notice(n.id);
+                                root.focus-shortcuts();
+                            }
                         }
                     }
                 }

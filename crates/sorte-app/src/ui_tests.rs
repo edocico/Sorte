@@ -19,7 +19,7 @@ use tempfile::TempDir;
 
 use crate::controller::AppController;
 use crate::locale::UiLanguage;
-use crate::slint_ui::{EntryRow, MainWindow, Tokens};
+use crate::slint_ui::{EntryRow, IoReason, MainWindow, NoticeKind, NoticeRow, Tokens};
 use crate::{sync_ui, test_support, wire_callbacks};
 
 thread_local! {
@@ -950,4 +950,88 @@ fn a_duration_arrow_key_press_is_one_undo_step() {
 
     press(&h.ui, Key::Space);
     assert!(h.ctrl.borrow().is_spinning());
+}
+
+#[test]
+#[cfg_attr(not(debug_assertions), ignore = "needs Slint debug info")]
+fn a_notice_with_a_long_path_stays_inside_the_stage() {
+    let assert_inside = |inner: &ElementHandle, outer: &ElementHandle, outer_name: &str| {
+        let ip = inner.absolute_position();
+        let is = inner.size();
+        let op = outer.absolute_position();
+        let os = outer.size();
+        assert!(
+            is.width > 0.0
+                && is.height > 0.0
+                && ip.x >= op.x
+                && ip.y >= op.y
+                && ip.x + is.width <= op.x + os.width
+                && ip.y + is.height <= op.y + os.height,
+            "inner ({}, {} + {}x{}) outside {outer_name} ({}, {} + {}x{})",
+            ip.x,
+            ip.y,
+            is.width,
+            is.height,
+            op.x,
+            op.y,
+            os.width,
+            os.height,
+        );
+    };
+
+    let ui = test_window();
+    ui.show().expect("show MainWindow");
+    let dismissed = Rc::new(RefCell::new(Vec::new()));
+    let record = Rc::clone(&dismissed);
+    let weak = ui.as_weak();
+    ui.on_dismiss_notice(move |id| {
+        record.borrow_mut().push(id);
+        if let Some(win) = weak.upgrade() {
+            win.set_notices(ModelRc::new(VecModel::from(Vec::new())));
+        }
+    });
+    let (spins, spin) = counter();
+    ui.on_spin_or_stop(spin);
+
+    let long_path = format!("/data/{}/list.json", "a".repeat(300));
+    ui.set_notices(ModelRc::new(VecModel::from(vec![NoticeRow {
+        id: 1,
+        kind: NoticeKind::OpenFailed,
+        count: 0,
+        path: long_path.into(),
+        subject: SharedString::default(),
+        reason: IoReason::PermissionDenied,
+        dismissible: true,
+    }])));
+
+    let stage = element(&ui, "stage-area");
+    for (lang, close_label) in [(UiLanguage::En, "Close"), (UiLanguage::It, "Chiudi")] {
+        let _ = slint::select_bundled_translation(lang.bundle_name());
+        let banner = element(&ui, "notice-banner");
+        let close = by_label(&ui, close_label);
+        assert!(banner.size().width <= 480.0, "banner width {} > 480", banner.size().width);
+        assert_inside(&banner, &stage, "stage-area");
+        assert_inside(&close, &banner, "notice-banner");
+        assert_inside(&close, &stage, "stage-area");
+    }
+
+    for tabs in 1..=10 {
+        ui.set_lists_open(false);
+        ui.set_menu_open(false);
+        settle();
+        click_at(&ui, "stage-area", 0.1);
+        for _ in 0..tabs {
+            press(&ui, Key::Tab);
+        }
+        press(&ui, Key::Return);
+        if !dismissed.borrow().is_empty() {
+            break;
+        }
+    }
+    assert_eq!(*dismissed.borrow(), [1], "Close must be reachable with Tab");
+
+    let before_space = spins.get();
+    press(&ui, Key::Space);
+    assert_eq!(spins.get(), before_space + 1, "dismissing a notice must restore shortcut focus");
+    ui.hide().expect("hide MainWindow");
 }

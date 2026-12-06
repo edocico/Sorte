@@ -128,6 +128,10 @@ Su macOS Slint 1.18 aggiunge sempre un menu dell'app fisso (Informazioni standar
 4. All'arrivo partono suono e confetti, poi compare la sovrapposizione risultato.
 5. L'azione scelta aggiorna lista e cronologia; Spazio riparte dal punto 3.
 
+**Avvisi non bloccanti**
+
+Gli errori e gli avvisi non bloccanti (file di lista saltati o messi da parte, preferenze reimpostate o illeggibili, errori di salvataggio, limiti di voci del picker) usano un'unica superficie a comparsa sovrapposta in alto a destra sulla scena (`notices` / `NoticeBanner`). Rust passa solo dati tipizzati (`Notice`: tipo di avviso, conteggio, percorso, soggetto e motivo I/O); Slint compone e traduce ogni frase con `@tr(...)` (con voci nel catalogo `.po` nello stesso commit). Chiudere un avviso con il pulsante dedicato restituisce il focus della tastiera alle scorciatoie.
+
 **Scorciatoie** (su macOS Cmd al posto di Ctrl)
 
 | Tasto | Azione |

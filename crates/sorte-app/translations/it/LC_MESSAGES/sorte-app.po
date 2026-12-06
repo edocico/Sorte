@@ -161,3 +161,74 @@ msgstr "Estrattore casuale desktop open source — GPL-3.0-only"
 
 msgid "Bundled fonts: Noto (SIL OFL 1.1). Powered by Rust, Slint, Vello & Kira (GPLv3-compatible licenses)."
 msgstr "Font inclusi: Noto (SIL OFL 1.1). Basato su Rust, Slint, Vello e Kira (licenze compatibili con GPLv3)."
+
+msgid "unexpected error"
+msgstr "errore imprevisto"
+
+msgid "permission denied"
+msgstr "permesso negato"
+
+msgid "the disk is read-only"
+msgstr "il disco è di sola lettura"
+
+msgid "the disk is full"
+msgstr "il disco è pieno"
+
+msgid "the file or folder is missing"
+msgstr "il file o la cartella non esiste"
+
+msgid "the file is damaged"
+msgstr "il file è danneggiato"
+
+msgid "{n} list file couldn't be opened and was left untouched."
+msgid_plural "{n} list files couldn't be opened and were left untouched."
+msgstr[0] "{n} file di lista non si è potuto aprire ed è stato lasciato com'era."
+msgstr[1] "{n} file di lista non si sono potuti aprire e sono stati lasciati com'erano."
+
+msgid "{n} damaged list was set aside in {}."
+msgid_plural "{n} damaged lists were set aside in {}."
+msgstr[0] "{n} lista danneggiata è stata messa da parte in {}."
+msgstr[1] "{n} liste danneggiate sono state messe da parte in {}."
+
+msgid "Your preferences were damaged and have been reset. The old file was kept as {}."
+msgstr "Le preferenze erano danneggiate e sono state reimpostate. Il vecchio file è stato conservato come {}."
+
+msgid "Your preferences were damaged and have been reset. The old file was left untouched, so preference changes won't be saved until Sorte restarts."
+msgstr "Le preferenze erano danneggiate e sono state reimpostate. Il vecchio file non è stato toccato, quindi le modifiche alle preferenze non verranno salvate fino al riavvio di Sorte."
+
+msgid "Couldn't read your preferences ({}), so Sorte is using the defaults and won't save preference changes until it restarts."
+msgstr "Impossibile leggere le preferenze ({}): Sorte usa quelle predefinite e non salverà le modifiche fino al riavvio."
+
+msgid "The data folder setting was damaged, so Sorte is using its default folder. The old setting was kept as {}."
+msgstr "L'impostazione della cartella dati era danneggiata, quindi Sorte usa la cartella predefinita. La vecchia impostazione è stata conservata come {}."
+
+msgid "Couldn't use the data folder {} ({}), so Sorte is using its default folder for this session."
+msgstr "Impossibile usare la cartella dati {} ({}): in questa sessione Sorte usa la cartella predefinita."
+
+msgid "Couldn't read the data folder setting ({}), so Sorte is using its default folder."
+msgstr "Impossibile leggere l'impostazione della cartella dati ({}), quindi Sorte usa la cartella predefinita."
+
+msgid "Couldn't open {}: {}."
+msgstr "Impossibile aprire {}: {}."
+
+msgid "Couldn't save your preferences: {}. Sorte will keep trying."
+msgstr "Impossibile salvare le preferenze: {}. Sorte continuerà a riprovare."
+
+msgid "Couldn't save the list \"{}\": {}. Sorte will keep trying."
+msgstr "Impossibile salvare la lista «{}»: {}. Sorte continuerà a riprovare."
+
+msgid "Couldn't delete the list \"{}\": {}."
+msgstr "Impossibile eliminare la lista «{}»: {}."
+
+msgid "At least {n} active entry required"
+msgid_plural "At least {n} active entries required"
+msgstr[0] "Serve almeno {n} voce attiva"
+msgstr[1] "Servono almeno {n} voci attive"
+
+msgid "At most {n} active entry allowed"
+msgid_plural "At most {n} active entries allowed"
+msgstr[0] "Al massimo {n} voce attiva"
+msgstr[1] "Al massimo {n} voci attive"
+
+msgid "This picker can't use this list"
+msgstr "Questo picker non può usare questa lista"

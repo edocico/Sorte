@@ -6,6 +6,7 @@ mod controller;
 mod fonts;
 mod locale;
 mod models;
+mod notices;
 mod registry;
 #[cfg(test)]
 mod test_support;
@@ -40,6 +41,7 @@ use sorte_store::{Language, Store, ThemeMode};
 use crate::controller::{AppController, PickerFieldKind};
 use crate::fonts::bundled_assets;
 use crate::locale::UiLanguage;
+use crate::notices::{Notice, Warning};
 
 mod slint_ui {
     #![allow(missing_docs, missing_debug_implementations, clippy::all)]
@@ -941,6 +943,19 @@ fn wire_callbacks(ui: &MainWindow, ctrl: &Rc<RefCell<AppController>>, gpu_active
             sync_ui(&win, &ctrl);
         });
     }
+
+    {
+        let weak = ui.as_weak();
+        let c = Rc::clone(ctrl);
+        ui.on_dismiss_notice(move |id| {
+            let Some(win) = weak.upgrade() else { return };
+            let mut ctrl = c.borrow_mut();
+            if id > 0 {
+                ctrl.dismiss_notice(id as u32);
+            }
+            sync_ui(&win, &ctrl);
+        });
+    }
 }
 
 fn handle_stage_pointer(
@@ -988,7 +1003,10 @@ fn sync_ui(ui: &MainWindow, ctrl: &AppController) {
     ui.set_is_spinning(ctrl.is_spinning());
     ui.set_can_undo(ctrl.can_undo());
     ui.set_can_redo(ctrl.can_redo());
-    ui.set_status_banner(SharedString::from(ctrl.status_banner().unwrap_or("")));
+    let notice_rows: Vec<NoticeRow> = ctrl.notices().iter().map(notice_row).collect();
+    if let Some(model) = models::sync_model(&ui.get_notices(), notice_rows, |a, b| a == b) {
+        ui.set_notices(model);
+    }
     ui.set_hover_label(SharedString::from(ctrl.hover_label().unwrap_or("")));
 
     let visible = doc.visible_entries().count();
@@ -1198,4 +1216,39 @@ fn same_field_row(a: &SchemaFieldRow, b: &SchemaFieldRow) -> bool {
 /// A Slint colour as `[r, g, b, a]`.
 fn color_rgba(c: slint::Color) -> [u8; 4] {
     [c.red(), c.green(), c.blue(), c.alpha()]
+}
+
+fn count_i32(n: usize) -> i32 {
+    i32::try_from(n).unwrap_or(i32::MAX)
+}
+
+fn notice_row(notice: &Notice) -> NoticeRow {
+    match notice.warning {
+        Warning::ListsSkipped { count } => NoticeRow {
+            id: notice.id as i32,
+            kind: NoticeKind::ListsSkipped,
+            count: count_i32(count),
+            path: SharedString::default(),
+            subject: SharedString::default(),
+            reason: IoReason::Other,
+            dismissible: true,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notice_rows_carry_kind_count_and_id() {
+        let row = notice_row(&Notice { id: 7, warning: Warning::ListsSkipped { count: 3 } });
+        assert_eq!(row.id, 7);
+        assert_eq!(row.kind, NoticeKind::ListsSkipped);
+        assert_eq!(row.count, 3);
+        assert_eq!(row.path, "");
+        assert_eq!(row.subject, "");
+        assert_eq!(row.reason, IoReason::Other);
+        assert!(row.dismissible);
+    }
 }
